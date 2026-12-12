@@ -70,8 +70,19 @@ jobs:
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw 'Inno Setup 6 ISCC.exe not found on runner' }
           "LUME_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # PR #23 falls back to a space-free D:\VS2026 junction because
+          # build-minimize-hosts.ps1 shells out via `cmd /d /s /c` and mangles
+          # quoted paths containing spaces (the 32-bit minimize host build).
+          $junction = 'D:\VS2026'
+          if (-not (Test-Path -LiteralPath $junction)) {
+            New-Item -ItemType Junction -Path $junction -Target $vc | Out-Null
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $junction 'VC\Auxiliary\Build\vcvarsall.bat'))) {
+            throw "VS junction is missing vcvarsall.bat: $junction"
+          }
           Write-Host "VCVARS=$vcvars"
           Write-Host "LUME_ISCC=$iscc"
+          Write-Host "VS_JUNCTION=$junction"
 
       - name: Install innounp
         shell: pwsh
@@ -184,8 +195,23 @@ jobs:
           path: installer-out/*.exe
           if-no-files-found: warn
 
+      - name: Verify installer produced
+        id: verify
+        if: always()
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -LiteralPath "$env:GITHUB_WORKSPACE\installer-out" -Filter *.exe -File -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if ($exe) {
+            "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "installer: $($exe.FullName) ($($exe.Length) bytes)"
+          } else {
+            "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host 'no installer produced'
+          }
+
       - name: Create release with installer
-        if: ${{ always() && inputs.make_installer != false }}
+        if: ${{ steps.verify.outputs.found == 'true' }}
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
