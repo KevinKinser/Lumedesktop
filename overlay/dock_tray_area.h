@@ -7,10 +7,13 @@
 #include "platform/windows/control_center/tray_icon_proxy.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj_core.h>
 #include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -46,6 +49,127 @@ inline std::wstring Wide(const std::string& text) {
     if (size > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// High resolution icons
+//
+// The tray proxy renders the HICON supplied by each app at a fixed 48 px, but
+// most tray apps only register a 16x16 / 32x32 image. Dock items are 58 logical
+// px and are further magnified by DPI and hover scale, so that bitmap was being
+// stretched past 100 px and looked blurry. For Dock-sized items, prefer the
+// application's own large icon resource (up to 256 px); the proxy bitmap stays
+// as a fallback so status-only tray apps still show something.
+namespace detail {
+inline constexpr int kDockIconPixels = 128;
+
+inline std::wstring ExePathForWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return {};
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return {};
+    std::wstring path;
+    wchar_t buf[32768]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (QueryFullProcessImageNameW(proc, 0, buf, &len) && len > 0) path.assign(buf, len);
+    CloseHandle(proc);
+    return path;
+}
+
+// Premultiplied BGRA with alpha recovered by black/white double render, the
+// same technique as the tray proxy but at a Dock-sized resolution.
+inline std::shared_ptr<const WidgetBitmap> BitmapFromHicon(HICON icon, int size) {
+    if (!icon || size <= 0) return nullptr;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+    HDC dc = CreateCompatibleDC(screen);
+    if (!dc) { ReleaseDC(nullptr, screen); return nullptr; }
+
+    auto render = [&](std::uint32_t fill, std::vector<std::uint32_t>& out) -> bool {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits) { if (dib) DeleteObject(dib); return false; }
+        auto* px = static_cast<std::uint32_t*>(bits);
+        const std::size_t count = static_cast<std::size_t>(size) * static_cast<std::size_t>(size);
+        std::fill(px, px + count, fill);
+        HGDIOBJ prev = SelectObject(dc, dib);
+        const BOOL ok = DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, prev);
+        if (ok) out.assign(px, px + count);
+        DeleteObject(dib);
+        return ok != FALSE;
+    };
+
+    std::vector<std::uint32_t> onBlack, onWhite;
+    const bool ok = render(0x00000000u, onBlack) && render(0x00FFFFFFu, onWhite);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    if (!ok || onBlack.size() != onWhite.size()) return nullptr;
+
+    auto bmp = std::make_shared<WidgetBitmap>();
+    bmp->width = static_cast<unsigned>(size);
+    bmp->height = static_cast<unsigned>(size);
+    bmp->pixels.resize(onBlack.size());
+    bool anyOpaque = false;
+    for (std::size_t i = 0; i < onBlack.size(); ++i) {
+        const std::uint32_t bk = onBlack[i], wh = onWhite[i];
+        const int b0 = static_cast<int>(bk & 0xFFu), g0 = static_cast<int>((bk >> 8) & 0xFFu), r0 = static_cast<int>((bk >> 16) & 0xFFu);
+        const int b1 = static_cast<int>(wh & 0xFFu), g1 = static_cast<int>((wh >> 8) & 0xFFu), r1 = static_cast<int>((wh >> 16) & 0xFFu);
+        const int a = (std::clamp(255 - (r1 - r0), 0, 255) +
+                       std::clamp(255 - (g1 - g0), 0, 255) +
+                       std::clamp(255 - (b1 - b0), 0, 255) + 1) / 3;
+        if (a > 8) anyOpaque = true;
+        const std::uint32_t pa = static_cast<std::uint32_t>(a);
+        bmp->pixels[i] = (pa << 24) |
+                         (static_cast<std::uint32_t>(std::min(r0, a)) << 16) |
+                         (static_cast<std::uint32_t>(std::min(g0, a)) << 8) |
+                         static_cast<std::uint32_t>(std::min(b0, a));
+    }
+    return anyOpaque ? bmp : nullptr;
+}
+
+inline std::shared_ptr<const WidgetBitmap> ExtractExeIcon(const std::wstring& exe) {
+    if (exe.empty()) return nullptr;
+    HICON large = nullptr, small = nullptr;
+    std::shared_ptr<const WidgetBitmap> bmp;
+    // Ask the shell for a 256 px icon; modern apps (WeChat 4.x, QQ, ...) ship one.
+    if (SUCCEEDED(SHDefExtractIconW(exe.c_str(), 0, 0, &large, &small,
+                                   MAKELONG(kDockIconPixels * 2, 32)))) {
+        if (large) bmp = BitmapFromHicon(large, kDockIconPixels);
+    }
+    if (small) DestroyIcon(small);
+    if (large) DestroyIcon(large);
+    if (!bmp) {
+        large = nullptr;
+        if (ExtractIconExW(exe.c_str(), 0, &large, nullptr, 1) > 0 && large)
+            bmp = BitmapFromHicon(large, kDockIconPixels);
+        if (large) DestroyIcon(large);
+    }
+    return bmp;
+}
+
+// Cached by executable path: SHDefExtractIconW can be slow and spawns shell work.
+inline std::shared_ptr<const WidgetBitmap> HighResIcon(HWND hwnd) {
+    const auto exe = ExePathForWindow(hwnd);
+    if (exe.empty()) return nullptr;
+    static std::mutex mutex;
+    static std::map<std::wstring, std::shared_ptr<const WidgetBitmap>> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = cache.find(exe);
+    if (it != cache.end()) return it->second;
+    auto bmp = ExtractExeIcon(exe);
+    cache.emplace(exe, bmp);
+    return bmp;
+}
+}  // namespace detail
 
 struct Rules {
     bool mergeRare = true;
@@ -153,11 +277,16 @@ public:
     std::shared_ptr<const WidgetBitmap> Icon(const std::string& key) const {
         if (IsMore(key)) {
             for (const auto& entry : entries_)
-                if (entry.native.icon && !rules_.hidden.count(entry.key)) return entry.native.icon;
+                if (!rules_.hidden.count(entry.key)) {
+                    if (const auto hi = detail::HighResIcon(entry.native.hwnd)) return hi;
+                    if (entry.native.icon) return entry.native.icon;
+                }
             return {};
         }
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
-        return it == entries_.end() ? std::shared_ptr<const WidgetBitmap>{} : it->native.icon;
+        if (it == entries_.end()) return {};
+        if (const auto hi = detail::HighResIcon(it->native.hwnd)) return hi;
+        return it->native.icon;
     }
     std::string Name(const std::string& key) const {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
