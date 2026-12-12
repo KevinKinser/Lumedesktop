@@ -213,6 +213,21 @@ jobs:
           call "%VCVARS%"
           powershell -NoProfile -ExecutionPolicy Bypass -File "%GITHUB_WORKSPACE%\scripts\package-wrapper.ps1"
 
+      - name: Collect compiled installer
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:GITHUB_WORKSPACE 'lume-src\build-artifacts\native-rebuild\package-original-pages'
+          $out  = Join-Path $env:GITHUB_WORKSPACE 'installer-out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $exe = Get-ChildItem -LiteralPath $root -Filter 'LumeSetup-*.exe' -Recurse -File -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) { Write-Host 'No compiled installer found in packaging workspace'; exit 0 }
+          $target = Join-Path $out 'LumeSetup-Integrated-1.1.6.exe'
+          Copy-Item -LiteralPath $exe.FullName -Destination $target -Force
+          Write-Host "collected: $($exe.FullName) -> $target ($((Get-Item $target).Length) bytes)"
+          Write-Host "sha256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash)"
+
       - name: Upload installer
         if: always()
         uses: actions/upload-artifact@v4
