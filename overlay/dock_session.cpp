@@ -43,6 +43,9 @@ constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5, S
 constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr int SummonHotkeyId = 0x7b6;
+// Win+1 .. Win+0 open the Nth fixed Dock icon, like the Windows taskbar.
+constexpr int PinnedHotkeyFirst = 0x7c0, PinnedHotkeyCount = 10;
+constexpr UINT PinnedHotkeyActivated = WM_APP + 0x7c1;
 // LumeWidgetMenu command codes for the Dock menus.
 enum Command : UINT {
     Close = 1, CloseWindow = 24, NoMaterial = 7, Liquid = 8, Frosted = 9, Settings = 11,
@@ -160,6 +163,10 @@ struct DockSession::Impl {
     HWINEVENTHOOK hook = nullptr, minimizeHook = nullptr;
     HHOOK summonMouseHook = nullptr;
     bool summonCapturing = false, summoned = false, summonHotkeyRegistered = false;
+    bool pinnedHotkeyRegistered[PinnedHotkeyCount]{};
+    HHOOK pinnedKeyHook = nullptr;
+    bool pinnedWinConsumed = false;  // a Win+digit was swallowed in this Win key hold
+    std::atomic<unsigned> pinnedHotkeyMask{0};  // bit i => slot i has a fixed Dock icon
     DockSummonEdge summonEdge;
     std::optional<std::size_t> pendingEdgeSummon;
     // Cover of the music playing elsewhere, polled at most once a second.
@@ -433,10 +440,13 @@ struct DockSession::Impl {
         return files.Rename(temporary, trayRulesPath);
     }
     void AppendTrayItems(std::vector<dock::Item>& next) {
-        const auto tray = trayArea.Items(prefs.showRunning);
+        const auto tray = trayArea.Items(prefs.showRunning, next);
         if (tray.empty()) return;
+        // The running area is the right-hand section, immediately before the
+        // control center. StartMenu sits at the far left, so it must not be an
+        // anchor or the tray icons would land at the front of the Dock.
         auto at = std::find_if(next.begin(), next.end(), [](const dock::Item& item) {
-            return item.kind == dock::Kind::SystemTray || item.kind == dock::Kind::StartMenu;
+            return item.kind == dock::Kind::SystemTray;
         });
         const bool separator = std::any_of(next.begin(), at, [](const dock::Item& item) {
             return item.kind == dock::Kind::Separator;
@@ -646,6 +656,7 @@ struct DockSession::Impl {
             return true;
         }
         items = std::move(next);
+        UpdatePinnedHotkeyMask();
         if (moved) {
             EndSummon();
             controlCenter.Close(); collectionPopup.Hide(); launchpad.Hide();
@@ -684,7 +695,82 @@ struct DockSession::Impl {
         POINT cursor{};
         summonEdge.Reset(GetCursorPos(&cursor) ? std::optional<POINT>{cursor} : std::nullopt, projected, prefs.edge);
     }
+    // Win+1..Win+0 open the Nth fixed (pinned / collection) Dock icon, the way
+    // the Windows taskbar does. Explorer registers these combinations itself,
+    // so RegisterHotKey usually fails; a low-level keyboard hook covers the
+    // slots Explorer owns and swallows the key only when Lume has an icon there.
+    void ReleasePinnedHotkeys() {
+        for (int i = 0; i < PinnedHotkeyCount; ++i) {
+            if (pinnedHotkeyRegistered[i] && helper) UnregisterHotKey(helper, PinnedHotkeyFirst + i);
+            pinnedHotkeyRegistered[i] = false;
+        }
+        if (pinnedKeyHook) { UnhookWindowsHookEx(pinnedKeyHook); pinnedKeyHook = nullptr; }
+        pinnedWinConsumed = false;
+        pinnedHotkeyMask.store(0);
+    }
+    void UpdatePinnedHotkeys() {
+        ReleasePinnedHotkeys();
+        if (!helper || !ready || stopped || gameIdle || !prefs.enabled) return;
+        int missing = 0;
+        for (int i = 0; i < PinnedHotkeyCount; ++i) {
+            const UINT code = static_cast<UINT>(i < 9 ? '1' + i : '0');
+            pinnedHotkeyRegistered[i] = RegisterHotKey(helper, PinnedHotkeyFirst + i,
+                                                       MOD_WIN | MOD_NOREPEAT, code) != FALSE;
+            if (!pinnedHotkeyRegistered[i]) ++missing;
+        }
+        if (missing) pinnedKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, PinnedKeyboard, GetModuleHandleW(nullptr), 0);
+        UpdatePinnedHotkeyMask();
+    }
+    void UpdatePinnedHotkeyMask() {
+        unsigned mask = 0;
+        int slot = 0;
+        for (const auto& item : items) {
+            if (slot >= PinnedHotkeyCount) break;
+            if (item.kind != dock::Kind::Pinned && item.kind != dock::Kind::Collection) continue;
+            mask |= 1u << slot++;
+        }
+        pinnedHotkeyMask.store(mask);
+    }
+    void ActivatePinnedHotkey(int slot) {
+        if (stopped || !ready || !prefs.enabled || slot < 0 || slot >= PinnedHotkeyCount) return;
+        int n = 0;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (items[i].kind != dock::Kind::Pinned && items[i].kind != dock::Kind::Collection) continue;
+            if (n++ != slot) continue;
+            Activate(i);
+            return;
+        }
+    }
+    static LRESULT CALLBACK PinnedKeyboard(int code, WPARAM message, LPARAM data) {
+        auto* self = current;
+        if (code == HC_ACTION && self && self->helper && self->pinnedKeyHook) {
+            const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+            const DWORD vk = key.vkCode;
+            const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+            // Swallow the Win key release too, otherwise the shell treats the
+            // (now invisible) digit as "Win pressed alone" and opens Start.
+            if (up && (vk == VK_LWIN || vk == VK_RWIN) && self->pinnedWinConsumed) {
+                self->pinnedWinConsumed = false;
+                return 1;
+            }
+            if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+                int slot = -1;
+                if (vk >= static_cast<DWORD>('1') && vk <= static_cast<DWORD>('9'))
+                    slot = static_cast<int>(vk - static_cast<DWORD>('1'));
+                else if (vk == static_cast<DWORD>('0')) slot = 9;
+                if (slot >= 0 && !self->pinnedHotkeyRegistered[slot] &&
+                    (self->pinnedHotkeyMask.load() & (1u << slot)) &&
+                    (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0)) {
+                    self->pinnedWinConsumed = true;
+                    PostMessageW(self->helper, PinnedHotkeyActivated, static_cast<WPARAM>(slot), 0);
+                    return 1;  // do not let Explorer's Win+digit taskbar hotkey fire
+                }
+            }
+        }
+        return CallNextHookEx(self ? self->pinnedKeyHook : nullptr, code, message, data);
+    }
     void UpdateSummonTriggers(bool resetEdge = false) {
+        UpdatePinnedHotkeys();
         if (summonHotkeyRegistered && helper) UnregisterHotKey(helper, SummonHotkeyId);
         summonHotkeyRegistered = false;
         const auto code = prefs.summonShortcutCode;
@@ -792,6 +878,7 @@ struct DockSession::Impl {
         return true;
     }
     void DestroyHelper(bool keepIcons = false) {
+        ReleasePinnedHotkeys();
         if (summonHotkeyRegistered && helper) UnregisterHotKey(helper, SummonHotkeyId);
         summonHotkeyRegistered = false;
         EndSummon();
@@ -841,6 +928,11 @@ struct DockSession::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (self && message == WM_HOTKEY && w == SummonHotkeyId) { self->BeginShortcutSummon(); return 0; }
+        if (self && message == WM_HOTKEY && w >= static_cast<WPARAM>(PinnedHotkeyFirst) &&
+            w < static_cast<WPARAM>(PinnedHotkeyFirst + PinnedHotkeyCount)) {
+            self->ActivatePinnedHotkey(static_cast<int>(w) - PinnedHotkeyFirst); return 0;
+        }
+        if (self && message == PinnedHotkeyActivated) { self->ActivatePinnedHotkey(static_cast<int>(w)); return 0; }
         if (self && message == EdgeSummonRequested) { self->BeginEdgeSummon(); return 0; }
         if (self && message == SummonedDockDismissed) { self->EndSummon(); return 0; }
         if (self && message == RecycleDropped) {
@@ -920,6 +1012,7 @@ struct DockSession::Impl {
             Refresh(true);
         }
         if (prefs.summonMode == dock::SummonMode::Edge) UpdateSummonTriggers(true);
+        else UpdatePinnedHotkeys();  // release/re-register Win+digit on game-idle changes
         ConfigureMotion(prefs);
     }
     bool Restore() {
