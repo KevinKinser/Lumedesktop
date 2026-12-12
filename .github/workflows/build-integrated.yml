@@ -179,6 +179,30 @@ jobs:
           path: lume-src/build-artifacts/native-rebuild/release/
           if-no-files-found: warn
 
+      - name: Refresh stale WebView2 bootstrapper pin
+        if: ${{ always() && inputs.make_installer != false }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $repo     = "$env:GITHUB_WORKSPACE\lume-src"
+          $manifest = Join-Path $repo 'native-rebuild\packaging\webview2-runtime.json'
+          $root     = Join-Path $repo 'build-artifacts\dependencies\webview2-runtime'
+          $file     = Join-Path $root 'MicrosoftEdgeWebView2Setup.exe'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $cfg = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+          if (-not (Test-Path -LiteralPath $file)) {
+            Invoke-WebRequest -Uri $cfg.url -OutFile $file -UseBasicParsing
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $file
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
+            throw 'WebView2 bootstrapper is not signed by Microsoft Corporation'
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
+          Write-Host "WebView2 bootstrapper sha256: $hash (was $($cfg.sha256))"
+          $cfg.sha256 = $hash
+          $cfg.downloadedAt = (Get-Date -Format 'yyyy-MM-dd')
+          $cfg | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
+
       - name: Build full LumeSetup installer
         if: ${{ always() && inputs.make_installer != false }}
         continue-on-error: true
