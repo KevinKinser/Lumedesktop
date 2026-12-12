@@ -1,0 +1,924 @@
+diff --git a/native-rebuild/platform/windows/dynamic_island/island_window.cpp b/native-rebuild/platform/windows/dynamic_island/island_window.cpp
+index 6ba3ca02..c7694b82 100644
+--- a/native-rebuild/platform/windows/dynamic_island/island_window.cpp
++++ b/native-rebuild/platform/windows/dynamic_island/island_window.cpp
+@@ -382,8 +382,8 @@ struct IslandWindow::Impl {
+     ULONGLONG refreshRetryAt = 0;
+     double lastSeconds = 0;
+     float drawnWidth = 0, drawnHeight = 0;
+-    // Retain a stable allocation through transitions; release expanded high
+-    // water pixels once the compact shape has settled.
++    // Retain a stable allocation through transitions so expanding does not
++    // reallocate the backing bitmap on the first frame.
+     float canvasWidth=480,canvasHeight=260;
+     ULONGLONG activeUntil = 0;
+     ULONGLONG automaticActiveUntil = 0;
+@@ -392,6 +392,21 @@ struct IslandWindow::Impl {
+     bool menuOpen = false, animating = false;
+     WidgetMaterialRuntime glass;
+     LumeMaterialParameters lastGlass{};
++    std::vector<std::uint32_t> glassContent;
++    unsigned glassContentWidth = 0, glassContentHeight = 0;
++    std::uint32_t contentGeneration = 0;
++    WidgetBitmap inputMask;
++    bool pullCandidate = false;
++    bool pullDragging = false;
++    bool pullFromExpanded = false;
++    int pullStartScreenY = 0;
++    int pullLastScreenY = 0;
++    double pullLastAt = 0;
++    float pullVelocityY = 0;
++    float pullBaseWidth = 0, pullBaseHeight = 0;
++    float pullTargetWidth = 0, pullTargetHeight = 0;
++    float pullProgress = 0;
++    POINT pullLensAt{};
+     EditWidget editWidget;
+     static inline std::vector<Impl*> instances;
+     static inline HHOOK outsideHook=nullptr;  // Shared only while at least one island is expanded.
+@@ -418,6 +433,9 @@ struct IslandWindow::Impl {
+         return GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info)!=FALSE;
+     }
+     bool Glass() const { return display.material != IslandMaterial::None; }
++    bool UseGlassContent() const {
++        return Glass() && !sampleRendering && glass.State() != WidgetMaterialState::TransparentFallback;
++    }
+     bool AboveApplications() const { return display.topmost || transientLayer; }
+     bool Attached() const {return display.shape==IslandShape::Standard;}
+     bool Wanted() const { return !suppressed; }  // The idle pill always shows.
+@@ -584,6 +602,7 @@ struct IslandWindow::Impl {
+         trajectory.clear();
+         keyframes.clear();
+         shapeFrames.clear();
++        SyncMotionStage();
+     }
+     // The motion is sampled ahead (every TrajectoryStepMs, from the current
+     // state to rest) whenever it starts or its targets change. Each frame reads
+@@ -667,6 +686,7 @@ struct IslandWindow::Impl {
+             for (int i = 0; i < 6; ++i) { m.x[i] = work[i].x; m.v[i] = work[i].v; }
+             trajectory.push_back(m);
+         }
++        SyncMotionStage();
+     }
+     double TrajectoryIndex(LONGLONG at) const {
+         return static_cast<double>(at - trajectoryStart) * 1000.0 / static_cast<double>(QpcFrequency()) / TrajectoryStepMs;
+@@ -752,7 +772,51 @@ struct IslandWindow::Impl {
+         POINT at{center - liveWidth / 2,
+                  static_cast<LONG>(std::lround(shown + (tucked - shown) * std::clamp(tuck.x, 0.f, 1.2f)))};
+         const auto opacity = static_cast<BYTE>(std::lround(std::clamp(presence.x, 0.f, 1.f) * 255));
+-        if (!surface.Upload(bitmap, static_cast<unsigned>(liveWidth), static_cast<unsigned>(liveHeight)) ||
++        const unsigned wPx = static_cast<unsigned>(liveWidth);
++        const unsigned hPx = static_cast<unsigned>(liveHeight);
++        if (UseGlassContent() && bitmap.width >= wPx && bitmap.height >= hPx) {
++            pullLensAt = at;
++            const std::size_t pixelCount = static_cast<std::size_t>(wPx) * hPx;
++            glassContent.resize(pixelCount);
++            for (unsigned y = 0; y < hPx; ++y) {
++                const auto* src = bitmap.pixels.data() + static_cast<std::size_t>(y) * bitmap.width;
++                auto* dst = glassContent.data() + static_cast<std::size_t>(y) * wPx;
++                std::memcpy(dst, src, static_cast<std::size_t>(wPx) * sizeof(std::uint32_t));
++            }
++            glassContentWidth = wPx;
++            glassContentHeight = hPx;
++            if (++contentGeneration == 0) ++contentGeneration;
++            const bool skipLayeredDuringPull = glass.State() == WidgetMaterialState::Ready &&
++                pullDragging && GetCapture() == hwnd;
++            if (!skipLayeredDuringPull) {
++                inputMask.width = wPx;
++                inputMask.height = hPx;
++                inputMask.pixels.resize(pixelCount);
++                std::fill_n(inputMask.pixels.data(), pixelCount, 0x01000000u);
++                const unsigned band = std::min({wPx / 2, hPx / 2,
++                    static_cast<unsigned>(std::ceil(Radius() * static_cast<float>(CanvasDpi()) / 96.f + 2.f))});
++                auto syncCorner = [&](unsigned x0, unsigned x1, unsigned y0, unsigned y1) {
++                    for (unsigned y = y0; y < y1; ++y) {
++                        const auto* src = bitmap.pixels.data() + static_cast<std::size_t>(y) * bitmap.width;
++                        auto* mask = inputMask.pixels.data() + static_cast<std::size_t>(y) * wPx;
++                        for (unsigned x = x0; x < x1; ++x) mask[x] = (src[x] >> 24) ? 0x01000000u : 0u;
++                    }
++                };
++                syncCorner(0, band, 0, band);
++                syncCorner(wPx - band, wPx, 0, band);
++                syncCorner(0, band, hPx - band, hPx);
++                syncCorner(wPx - band, wPx, hPx - band, hPx);
++                if (!surface.Upload(inputMask, wPx, hPx) ||
++                    !surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity)) return false;
++            }
++            SubmitGlass();
++            if (glass.State() == WidgetMaterialState::TransparentFallback) {
++                if (!surface.Upload(bitmap, wPx, hPx) ||
++                    !surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity)) return false;
++            }
++            return true;
++        }
++        if (!surface.Upload(bitmap, wPx, hPx) ||
+             !surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity)) return false;
+         SubmitGlass();
+         return true;
+@@ -787,7 +851,12 @@ struct IslandWindow::Impl {
+             k.lensY = (y - static_cast<float>(window.top)) / dipScale;
+             k.lensWidth = w * scale;
+             k.lensHeight = h * scale;
++            k.contentX = 0;
++            k.contentY = 0;
++            k.contentWidth = k.lensWidth;
++            k.contentHeight = k.lensHeight;
+             k.opacity = std::clamp(m.x[2], 0.f, 1.f);
++            k.contentOpacity = k.opacity;
+             k.cornerRadius = RadiusFor(h) * scale;
+             keyframes.push_back(k);
+             shapeFrames.push_back(mix);
+@@ -815,7 +884,26 @@ struct IslandWindow::Impl {
+         // a stream of identical visual material updates while it is expanding.
+         if (p.frosted) { p.contactX = -.62f; p.contactY = -.85f; }
+         else MaterialContact(hwnd, width.x * scale, height.x * scale, dpi, p.contactX, p.contactY);
+-        const bool timeline = animating && trajectory.size() > 1 && p.reducedMotion == 0 &&
++        const bool v7Content = UseGlassContent() && !glassContent.empty() &&
++            glassContentWidth > 0 && glassContentHeight > 0;
++        if (v7Content) {
++            const float dipScale = static_cast<float>(dpi) / 96.f;
++            p.contentEnabled = 1;
++            p.contentX = 0;
++            p.contentY = 0;
++            p.contentWidth = static_cast<float>(glassContentWidth) / dipScale;
++            p.contentHeight = static_cast<float>(glassContentHeight) / dipScale;
++            p.contentPixels = glassContent.data();
++            p.contentPixelWidth = glassContentWidth;
++            p.contentPixelHeight = glassContentHeight;
++            p.contentGeneration = contentGeneration;
++        }
++        // When V7 same-frame glass+foreground composition is active, reuse the
++        // exact single-clock integer geometry from Place() (identical to the
++        // None-material path) with IslandStageBounds reserving the swap-chain
++        // stage. This avoids dual-clock timeline wobble and avoids any offset
++        // race when hwnd moves.
++        const bool timeline = !v7Content && animating && !pullDragging && trajectory.size() > 1 && p.reducedMotion == 0 &&
+             (!keyframes.empty() || BuildKeyframes());
+         if (timeline) {
+             // Radius, opacity and shape are sampled from the immutable timeline
+@@ -834,11 +922,30 @@ struct IslandWindow::Impl {
+             p.timelineStepMs = TrajectoryStepMs;
+             p.timelineStart = trajectoryStart;
+             p.islandShapeTimeline=shapeFrames.data();
++        } else if (pullDragging && v7Content) {
++            // Lock lens geometry to the exact contentPixels submitted this frame
++            // while IslandStageBounds reserves the full expanded swap-chain stage.
++            RECT window{};
++            const float dipScale = static_cast<float>(dpi) / 96.f;
++            p.lensOverride = 1;
++            if (GetWindowRect(hwnd, &window)) {
++                p.lensX = static_cast<float>(pullLensAt.x - window.left) / dipScale;
++                p.lensY = static_cast<float>(pullLensAt.y - window.top) / dipScale;
++            } else {
++                p.lensX = 0;
++                p.lensY = 0;
++            }
++            p.lensWidth = p.contentWidth;
++            p.lensHeight = p.contentHeight;
+         }
+         if (timeline && p.frosted && lastGlass.owner == p.owner &&
+             lastGlass.timeline == p.timeline && lastGlass.timelineCount == p.timelineCount &&
+             lastGlass.timelineStepMs == p.timelineStepMs && lastGlass.timelineStart == p.timelineStart &&
+-            lastGlass.islandShapeTimeline == p.islandShapeTimeline) {
++            lastGlass.islandShapeTimeline == p.islandShapeTimeline &&
++            (!v7Content || (lastGlass.contentEnabled == p.contentEnabled &&
++                            lastGlass.contentGeneration == p.contentGeneration &&
++                            lastGlass.contentPixelWidth == p.contentPixelWidth &&
++                            lastGlass.contentPixelHeight == p.contentPixelHeight))) {
+             return;
+         }
+         SubmitMaterial(glass, p, lastGlass);
+@@ -846,6 +953,8 @@ struct IslandWindow::Impl {
+     void DetachGlass() {
+         glass.Detach();
+         lastGlass = {};
++        glassContent.clear();
++        glassContentWidth = glassContentHeight = 0;
+     }
+ 
+     // --- Drawing -------------------------------------------------------------
+@@ -2615,10 +2724,7 @@ struct IslandWindow::Impl {
+         const float w = std::clamp(width.x, 1.f, CanvasWidth), h = std::clamp(height.x, 1.f, CanvasHeight);
+         drawnWidth = w;
+         drawnHeight = h;
+-        if(!expanded&&width.Settled()&&height.Settled()){
+-            canvasWidth=480;canvasHeight=260;
+-        }
+-        if(expanded&&!notificationDetail){
++        if ((expanded || pullDragging) && !notificationDetail) {
+             const float contentWidth=ToolPage()?ToolPanelWidth():
+                 page==IslandPage::History?ToolPanelWidth(HistoryWidth):
+                 page==IslandPage::Reminder?PageWidth:Workspace()?WorkspaceSize().width:ExpandedWidth;
+@@ -2668,7 +2774,8 @@ struct IslandWindow::Impl {
+         const float openingReveal=std::clamp((e-.55f)/.45f,0.f,1.f);
+         // The shell may overshoot and contract again. Content reveals once;
+         // reusing that oscillation as opacity made dark print pulse on paper.
+-        if(Workspace())workspaceReveal=expanded?std::max(workspaceReveal,openingReveal):std::min(workspaceReveal,openingReveal);
++        if (pullDragging) workspaceReveal = std::clamp((std::clamp(pullProgress, 0.f, 1.f) - .35f) / .65f, 0.f, 1.f);
++        else if(Workspace())workspaceReveal=expanded?std::max(workspaceReveal,openingReveal):std::min(workspaceReveal,openingReveal);
+         else workspaceReveal=openingReveal;
+         const float content = workspaceReveal * std::clamp(pageFade.x, 0.f, 1.f)*revealed;
+         // The new page slides in sideways while it fades in.
+@@ -2689,7 +2796,7 @@ struct IslandWindow::Impl {
+         if(page==IslandPage::Music)EditHint(content);
+         canvas->PopClip();
+         canvas->PopClip();
+-        if(expanded&&!notificationDetail)Navigation(w,workspaceReveal*revealed);
++        if((expanded || (pullDragging && workspaceReveal > .05f)) && !notificationDetail)Navigation(w,workspaceReveal*revealed);
+         if (e > .9f) Dots(w, h, content);
+         return FinishShape();
+     }
+@@ -2697,9 +2804,41 @@ struct IslandWindow::Impl {
+     bool FinishShape() {
+         if(!canvas->Finish(bitmap))return false;
+         const auto scale=static_cast<float>(CanvasDpi())/96.f;
+-        if(shape.x<=0)return true;
+         const float w=drawnWidth*scale,h=drawnHeight*scale;
+-        const float radius=Radius()*scale,mix=std::clamp(shape.x,0.f,1.f);
++        const float radius=Radius()*scale;
++        if(shape.x<=0){
++            const float e = Expansion();
++            if (e > .01f && e < .99f && radius > 1.f && bitmap.width > 0 && bitmap.height > 0) {
++                const unsigned liveW = std::min(bitmap.width, static_cast<unsigned>(std::ceil(w)));
++                const unsigned liveH = std::min(bitmap.height, static_cast<unsigned>(std::ceil(h)));
++                const unsigned band = std::min({liveW / 2, liveH / 2, static_cast<unsigned>(std::ceil(radius + 1.f))});
++                auto clipCorner = [&](unsigned x0, unsigned x1, unsigned y0, unsigned y1, float cx, float cy) {
++                    for (unsigned y = y0; y < y1; ++y) {
++                        const float dy = static_cast<float>(y) + .5f - cy;
++                        for (unsigned x = x0; x < x1; ++x) {
++                            const float dx = static_cast<float>(x) + .5f - cx;
++                            const float dist = std::hypot(dx, dy) - radius;
++                            if (dist <= -.5f) continue;
++                            auto& px = bitmap.pixels[static_cast<std::size_t>(y) * bitmap.width + x];
++                            if (!px) continue;
++                            if (dist >= .5f) { px = 0; continue; }
++                            const float cov = .5f - dist;
++                            const unsigned scale256 = static_cast<unsigned>(std::lround(cov * 256.f));
++                            std::uint32_t out = 0;
++                            for (const unsigned shift : {0u, 8u, 16u, 24u})
++                                out |= ((((px >> shift) & 255u) * scale256 + 128u) >> 8) << shift;
++                            px = out;
++                        }
++                    }
++                };
++                clipCorner(0, band, 0, band, radius, radius);
++                clipCorner(liveW - band, liveW, 0, band, w - radius, radius);
++                clipCorner(0, band, liveH - band, liveH, radius, h - radius);
++                clipCorner(liveW - band, liveW, liveH - band, liveH, w - radius, h - radius);
++            }
++            return true;
++        }
++        const float mix=std::clamp(shape.x,0.f,1.f);
+         return shapeMask.Apply(bitmap,w,h,radius,mix,scale);
+     }
+ 
+@@ -2730,6 +2869,77 @@ struct IslandWindow::Impl {
+             if(current->foregroundHook==hook&&current->hwnd)PostMessageW(current->hwnd,ForegroundMessage,0,0);
+     }
+ 
++    void PreallocateCanvas() {
++        const float contentWidth = Workspace() ? WorkspaceSize().width : ExpandedWidth;
++        const float contentHeight = Workspace() ? WorkspaceSize().height : ExpandedHeight;
++        canvasWidth = std::max(canvasWidth, std::min(CanvasWidth, std::ceil(contentWidth * 1.18f)));
++        canvasHeight = std::max(canvasHeight, std::min(CanvasHeight, std::ceil(contentHeight * 1.18f)));
++    }
++    void SetStageRect(int left, int top, int widthPx, int heightPx) {
++        if (!hwnd) return;
++        const auto pack = [](int a, int b) {
++            return reinterpret_cast<HANDLE>(
++                (static_cast<std::uintptr_t>(static_cast<std::uint32_t>(a)) << 32) |
++                static_cast<std::uint32_t>(b));
++        };
++        SetPropW(hwnd, lume::window_ids::IslandStageOriginProp, pack(left, top));
++        SetPropW(hwnd, lume::window_ids::IslandStageExtentProp, pack(std::max(1, widthPx), std::max(1, heightPx)));
++    }
++    void ClearStageRect() {
++        if (!hwnd) return;
++        RemovePropW(hwnd, lume::window_ids::IslandStageOriginProp);
++        RemovePropW(hwnd, lume::window_ids::IslandStageExtentProp);
++    }
++    void SyncMotionStage() {
++        if (!hwnd) return;
++        if (pullDragging || pullCandidate) {
++            SetPullStage(true);
++            return;
++        }
++        if (!animating || trajectory.empty()) {
++            ClearStageRect();
++            return;
++        }
++        MONITORINFO info{sizeof(info)};
++        if (!ReadMonitor(info)) return;
++        const int center = info.rcWork.left + (info.rcWork.right - info.rcWork.left) / 2;
++        const float floating = static_cast<float>(info.rcWork.top + Px(TopMargin));
++        int minLeft = INT_MAX, minTop = INT_MAX, maxRight = INT_MIN, maxBottom = INT_MIN;
++        for (const auto& m : trajectory) {
++            const float mix = std::clamp(m.x[5], 0.f, 1.f);
++            const float shown = floating + (static_cast<float>(info.rcMonitor.top) - floating) * mix;
++            const int wPx = std::max(1, Px(std::clamp(m.x[0], 1.f, CanvasWidth)));
++            const int hPx = std::max(1, Px(std::clamp(m.x[1], 1.f, CanvasHeight)));
++            const float tucked = static_cast<float>(info.rcMonitor.top + Px(TuckedSliver) - hPx);
++            const int x = center - wPx / 2;
++            const int y = static_cast<int>(std::lround(shown + (tucked - shown) * std::clamp(m.x[3], 0.f, 1.2f)));
++            minLeft = std::min(minLeft, x);
++            minTop = std::min(minTop, y);
++            maxRight = std::max(maxRight, x + wPx);
++            maxBottom = std::max(maxBottom, y + hPx);
++        }
++        if (minLeft < maxRight && minTop < maxBottom)
++            SetStageRect(minLeft, minTop, maxRight - minLeft, maxBottom - minTop);
++    }
++    void SetPullStage(bool active) {
++        if (!hwnd) return;
++        if (!active) {
++            if (animating && !trajectory.empty()) SyncMotionStage();
++            else ClearStageRect();
++            return;
++        }
++        MONITORINFO info{sizeof(info)};
++        if (!ReadMonitor(info)) return;
++        const int center = info.rcWork.left + (info.rcWork.right - info.rcWork.left) / 2;
++        const float mix = std::clamp(shape.x, 0.f, 1.f);
++        const float floating = static_cast<float>(info.rcWork.top + Px(TopMargin));
++        const int top = static_cast<int>(std::lround(floating + (static_cast<float>(info.rcMonitor.top) - floating) * mix));
++        const int stageW = std::max(1, Px(std::max(pullBaseWidth, pullTargetWidth * 1.08f)));
++        const int stageH = std::max(1, Px(std::max(pullBaseHeight, pullTargetHeight * 1.08f)));
++        const int left = center - stageW / 2;
++        SetStageRect(left, top, stageW, stageH);
++    }
++
+     // --- Lifecycle -----------------------------------------------------------
+ 
+     bool Start(const widget::Preferences& next, const IslandDisplay& options) {
+@@ -2737,6 +2947,7 @@ struct IslandWindow::Impl {
+         if (hwnd && display.topmost!=options.topmost) Stop();
+         const bool popupChanged = display.autoPopupEnabled != options.autoPopupEnabled;
+         display = options;
++        PreallocateCanvas();
+         todoCacheValid = false;
+         calendarInfo.clear();
+         if (hwnd) {
+@@ -2815,7 +3026,10 @@ struct IslandWindow::Impl {
+     }
+     void Stop() {
+         CancelToolDrag();toolMotion.Reset();toolMotionAt=0;
+-        if(hwnd)RemovePropW(hwnd,lume::window_ids::FileDropProp);
++        if(hwnd){
++            RemovePropW(hwnd,lume::window_ids::FileDropProp);
++            SetPullStage(false);
++        }
+         fileDrop.Detach();
+         fileDropAttached=false;
+         draggingFile=false;
+@@ -2848,6 +3062,10 @@ struct IslandWindow::Impl {
+         }
+         surface.Release();
+         shapeMask.Reset();
++        glassContent.clear();
++        glassContentWidth = glassContentHeight = 0;
++        inputMask = {};
++        pullCandidate = pullDragging = pullFromExpanded = false;
+         canvas.reset();
+         preview.reset();
+         notificationIcons.Clear();
+@@ -2905,6 +3123,108 @@ struct IslandWindow::Impl {
+         if (act) act(dynamic_island::Action::ExpansionChanged);
+     }
+ 
++    bool CanStartPull(int hit) const {
++        if (copyFeedback || notificationDetail || (notice && !expanded)) return false;
++        if (!expanded) return hit == 0 || hit == 600 || hit == 601;
++        return hit == 0;
++    }
++    void PreparePullMetrics() {
++        if (HasCompactWidgets()) {
++            pullBaseWidth = 260.f;
++            pullBaseHeight = 36.f;
++        } else if (HasMedia()) {
++            pullBaseWidth = CompactWidth;
++            pullBaseHeight = CompactHeight;
++        } else {
++            pullBaseWidth = IdleWidth;
++            pullBaseHeight = IdleHeight;
++        }
++        if (page == IslandPage::Reminder) {
++            pullTargetWidth = PageWidth;
++            pullTargetHeight = ReminderHeight;
++        } else if (page == IslandPage::History) {
++            pullTargetWidth = ToolPanelWidth(HistoryWidth);
++            pullTargetHeight = HistoryHeight;
++        } else if (ToolPage()) {
++            pullTargetWidth = ToolPanelWidth();
++            pullTargetHeight = ToolHeight;
++        } else if (Workspace()) {
++            const auto size = WorkspaceSize();
++            pullTargetWidth = size.width;
++            pullTargetHeight = size.height;
++        } else {
++            pullTargetWidth = ExpandedWidth;
++            pullTargetHeight = ExpandedHeight;
++        }
++    }
++    void BeginPullDrag(int startScreenY) {
++        pullDragging = true;
++        pullFromExpanded = expanded;
++        pullStartScreenY = pullLastScreenY = startScreenY;
++        pullLastAt = Seconds();
++        pullVelocityY = 0;
++        KillTimer(hwnd, HoverTimer);
++        KillTimer(hwnd, CollapseTimer);
++        StopClock();
++        tuck.Snap(0);
++        if (!pullFromExpanded) {
++            ResetCalendar();
++            const auto pages = Pages();
++            if (!pages.empty() && std::find(pages.begin(), pages.end(), page) == pages.end()) page = pages.front();
++            pageFade.Snap(1);
++            SyncPerformance();
++        }
++        PreparePullMetrics();
++        pullProgress = pullFromExpanded ? 1.f : 0.f;
++        SetPullStage(true);
++    }
++    void UpdatePullDrag(int screenY) {
++        if (!pullDragging || !hwnd) return;
++        const float dipPerPx = 96.f / static_cast<float>(CanvasDpi());
++        const double now = Seconds();
++        const double dt = now - pullLastAt;
++        if (dt > 0.001) {
++            const float inst = static_cast<float>(screenY - pullLastScreenY) * dipPerPx / static_cast<float>(dt);
++            pullVelocityY = pullVelocityY * .45f + inst * .55f;
++        }
++        pullLastScreenY = screenY;
++        pullLastAt = now;
++        const float dy = static_cast<float>(screenY - pullStartScreenY) * dipPerPx;
++        const float span = std::max(80.f, pullTargetHeight - pullBaseHeight);
++        const float raw = (pullFromExpanded ? 1.f : 0.f) + dy / span;
++        float p = 0.f;
++        if (raw <= 0.f) p = 0.f;
++        else if (raw <= 1.f) p = raw;
++        else p = 1.f + std::min(.08f, (raw - 1.f) * .12f);
++        pullProgress = p;
++        const float nextW = pullBaseWidth + (pullTargetWidth - pullBaseWidth) * p;
++        const float nextH = pullBaseHeight + (pullTargetHeight - pullBaseHeight) * p;
++        const bool pixelChanged = Px(nextW) != Px(drawnWidth) || Px(nextH) != Px(drawnHeight);
++        width.x = nextW;
++        height.x = nextH;
++        width.v = 0;
++        height.v = 0;
++        if (pixelChanged) Place();
++    }
++    void EndPullDrag(bool commit) {
++        if (!pullDragging) { pullCandidate = false; return; }
++        const bool fromExpanded = pullFromExpanded;
++        const float progress = pullProgress;
++        const float velocity = pullVelocityY;
++        pullDragging = false;
++        pullCandidate = false;
++        pullFromExpanded = false;
++        bool wantExpanded = fromExpanded;
++        if (commit) {
++            if (!fromExpanded) wantExpanded = progress >= .22f || velocity > 280.f;
++            else wantExpanded = !(progress <= .78f || velocity < -280.f);
++        }
++        height.v = std::clamp(velocity, -1200.f, 1200.f);
++        if (wantExpanded != expanded) Expand(wantExpanded, false);
++        else Animate();
++        SetPullStage(false);
++    }
++
+     // --- Input -----------------------------------------------------------------
+ 
+     int Hit(LPARAM l) const {
+@@ -3531,9 +3851,44 @@ struct IslandWindow::Impl {
+         case WM_LBUTTONDOWN:
+             self->pressed = self->Hit(l);
+             self->pressPoint={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
++            self->pullCandidate = self->CanStartPull(self->pressed);
++            if (self->pullCandidate) {
++                POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
++                ClientToScreen(hwnd, &pt);
++                self->pullStartScreenY = self->pullLastScreenY = pt.y;
++                self->pullLastAt = Seconds();
++                self->pullVelocityY = 0;
++                // Pre-arm the expanded glass stage on mouse-down so a fast
++                // swipe down wakes LumeGlass before the drag threshold fires.
++                self->PreparePullMetrics();
++                self->SetPullStage(true);
++                if (self->Glass()) {
++                    if (++self->contentGeneration == 0) ++self->contentGeneration;
++                    self->SubmitGlass();
++                }
++            }
+             if (self->pressed >= 0) SetCapture(hwnd);
+             return 0;
+         case WM_MOUSEMOVE: {
++            if ((w & MK_LBUTTON) && GetCapture() == hwnd && self->pullCandidate &&
++                !self->pullDragging && !self->toolInteraction.Dragging()) {
++                POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
++                ClientToScreen(hwnd, &pt);
++                const int dy = pt.y - self->pullStartScreenY;
++                const int threshold = std::max(4, GetSystemMetrics(SM_CYDRAG));
++                if ((!self->expanded && dy >= threshold) || (self->expanded && dy <= -threshold)) {
++                    self->BeginPullDrag(self->pullStartScreenY);
++                    self->UpdatePullDrag(pt.y);
++                    return 0;
++                }
++            }
++            if (self->pullDragging) {
++                if (!(w & MK_LBUTTON)) { self->EndPullDrag(true); return 0; }
++                POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
++                ClientToScreen(hwnd, &pt);
++                self->UpdatePullDrag(pt.y);
++                return 0;
++            }
+             if((w&MK_LBUTTON)&&GetCapture()==hwnd&&
+                ((self->pressed>=ClipboardItemFirst&&self->pressed<ClipboardItemFirst+static_cast<int>(IslandClipboardMaxLimit))||
+                 (self->pressed>=3100&&self->pressed<3132))&&
+@@ -3575,6 +3930,13 @@ struct IslandWindow::Impl {
+         }
+         case WM_MOUSELEAVE: self->Hover(false); return 0;
+         case WM_LBUTTONUP: {
++            if (self->pullDragging) {
++                self->pressed = -1;
++                self->EndPullDrag(true);
++                if (GetCapture() == hwnd) ReleaseCapture();
++                return 0;
++            }
++            self->pullCandidate = false;
+             if(self->toolInteraction.Dragging()){
+                 self->toolPointer=self->ToolPoint(l);self->PreviewToolDrag();
+                 const auto point=self->ToolPoint(l);
+@@ -3586,9 +3948,13 @@ struct IslandWindow::Impl {
+             self->pressed = -1;
+             if (GetCapture() == hwnd) ReleaseCapture();
+             if (clicked) self->Click(hit);
++            self->SetPullStage(false);
+             return 0;
+         }
+         case WM_CAPTURECHANGED: {
++            if (self->pullDragging) self->EndPullDrag(false);
++            else self->SetPullStage(false);
++            self->pullCandidate = false;
+             const bool dragging=self->toolInteraction.Dragging();self->CancelToolDrag();self->pressed=-1;
+             if(dragging&&self->visible&&!self->animating)self->Place();return 0;
+         }
+diff --git a/native-rebuild/platform/windows/lume_window_ids.h b/native-rebuild/platform/windows/lume_window_ids.h
+index f74c6eed..e9d0d662 100644
+--- a/native-rebuild/platform/windows/lume_window_ids.h
++++ b/native-rebuild/platform/windows/lume_window_ids.h
+@@ -35,6 +35,9 @@ inline constexpr wchar_t GlassRestackPendingProp[] = L"LumeGlassRestackPending";
+ // The icon HWND supplies the stable length of the Dock's frosted canvas.
+ inline constexpr wchar_t DockHorizontalStageProp[] = L"LumeDockHorizontalStage";
+ inline constexpr wchar_t DockVerticalStageProp[] = L"LumeDockVerticalStage";
++// Packed screen-pixel bounds reserving the Dynamic Island's glass stage during interactive pulls.
++inline constexpr wchar_t IslandStageOriginProp[] = L"LumeIslandStageOrigin";
++inline constexpr wchar_t IslandStageExtentProp[] = L"LumeIslandStageExtent";
+ // Runtime-only display policy; never changes the persisted enabled preference.
+ inline constexpr wchar_t LayerSuppressedProp[] = L"LumeLayerSuppressed";
+ inline constexpr wchar_t LayerRoleProp[] = L"LumeLayerRole";
+diff --git a/native-rebuild/platform/windows/material/material_engine.cpp b/native-rebuild/platform/windows/material/material_engine.cpp
+index 95f08a44..018a05c7 100644
+--- a/native-rebuild/platform/windows/material/material_engine.cpp
++++ b/native-rebuild/platform/windows/material/material_engine.cpp
+@@ -1,4 +1,5 @@
+ #include "material_api.h"
++#include "glass_scope.h"
+ #include "material_diagnostics.h"
+ #include "context_mutex.h"
+ #include "../lume_window_ids.h"
+@@ -346,15 +347,40 @@ RECT OwnerMonitorBounds(HWND owner, const RECT& fallback) {
+   return fallback;
+ }
+ 
++RECT IslandStageBounds(const GlassInstance* glass) {
++  if (!glass->owner) return {};
++  const HANDLE extentProp = GetPropW(glass->owner, lume::window_ids::IslandStageExtentProp);
++  if (!extentProp) return {};
++  const HANDLE originProp = GetPropW(glass->owner, lume::window_ids::IslandStageOriginProp);
++  const auto o = reinterpret_cast<std::uintptr_t>(originProp);
++  const auto e = reinterpret_cast<std::uintptr_t>(extentProp);
++  const LONG left = static_cast<LONG>(static_cast<std::int32_t>(o >> 32));
++  const LONG top = static_cast<LONG>(static_cast<std::int32_t>(o & 0xffffffffu));
++  const LONG width = static_cast<LONG>(static_cast<std::int32_t>(e >> 32));
++  const LONG height = static_cast<LONG>(static_cast<std::int32_t>(e & 0xffffffffu));
++  if (width <= 0 || height <= 0) return {};
++  return {left, top, left + width, top + height};
++}
++
+ void RefreshLiveLens(GlassInstance* glass) {
+   if (!glass->owner || !IsWindow(glass->owner)) return;
+   RECT client = {};
+   POINT origin = {0, 0};
+   if (!GetClientRect(glass->owner, &client) || !ClientToScreen(glass->owner, &origin)) return;
+   glass->lensPrecise.store(false, std::memory_order_relaxed);
++  const RECT islandStage = IslandStageBounds(glass);
+   {
+     std::lock_guard<std::mutex> lock(glass->contentMutex);
+-    if (!glass->lensOverride) glass->stageWidth.store(0, std::memory_order_relaxed);
++    if (!glass->lensOverride) {
++      if (!IsRectEmpty(&islandStage)) {
++        glass->stageX.store(islandStage.left, std::memory_order_relaxed);
++        glass->stageY.store(islandStage.top, std::memory_order_relaxed);
++        glass->stageWidth.store(islandStage.right - islandStage.left, std::memory_order_relaxed);
++        glass->stageHeight.store(islandStage.bottom - islandStage.top, std::memory_order_relaxed);
++      } else {
++        glass->stageWidth.store(0, std::memory_order_relaxed);
++      }
++    }
+     if (glass->lensOverride) {
+       const float scale = GetDpiForWindow(glass->owner) / 96.0f;
+       if (glass->anchored) {
+@@ -367,6 +393,11 @@ void RefreshLiveLens(GlassInstance* glass) {
+         glass->stageHeight.store(glass->anchorStage.bottom - glass->anchorStage.top, std::memory_order_relaxed);
+         glass->stageX.store(glass->anchorStage.left, std::memory_order_relaxed);
+         glass->stageY.store(glass->anchorStage.top, std::memory_order_relaxed);
++      } else if (!IsRectEmpty(&islandStage)) {
++        glass->stageX.store(islandStage.left, std::memory_order_relaxed);
++        glass->stageY.store(islandStage.top, std::memory_order_relaxed);
++        glass->stageWidth.store(islandStage.right - islandStage.left, std::memory_order_relaxed);
++        glass->stageHeight.store(islandStage.bottom - islandStage.top, std::memory_order_relaxed);
+       } else {
+         glass->stageWidth.store(client.right - client.left, std::memory_order_relaxed);
+         glass->stageHeight.store(client.bottom - client.top, std::memory_order_relaxed);
+@@ -489,6 +520,20 @@ RECT SurfaceCanvasBounds(GlassInstance* glass, const RECT& desktop, const RECT&
+     RECT visible{};
+     if (IntersectRect(&visible, &body, &desktop) && covers(*existing, visible)) return *existing;
+   }
++  // When the Dynamic Island settles after an anchored spring overshoot, retain
++  // the existing canvas if it already covers the settled lens within a modest
++  // overshoot margin, avoiding a redundant SetWindowPos + ResizeBuffers flash
++  // on the final frosted frame while still shrinking on full collapse.
++  if (existing && glass->studioScope == lume::platform::windows::glass_scope::DynamicIsland &&
++      !covers(*existing, monitor)) {
++    const LONG haveW = existing->right - existing->left, haveH = existing->bottom - existing->top;
++    const LONG wantW = clipped.right - clipped.left, wantH = clipped.bottom - clipped.top;
++    if (haveW >= wantW && haveH >= wantH && haveW <= wantW * 155 / 100 && haveH <= wantH * 155 / 100) {
++      InflateRect(&body, extent, extent);
++      RECT visible{};
++      if (IntersectRect(&visible, &body, &desktop) && covers(*existing, visible)) return *existing;
++    }
++  }
+   return clipped;
+ }
+ 
+@@ -857,6 +902,7 @@ bool InitializeAndRun(GlassInstance* glass) {
+   ComPtr<ID3D11Texture2D> contentTexture;
+   ComPtr<ID3D11ShaderResourceView> contentView;
+   unsigned contentTextureWidth = 0, contentTextureHeight = 0;
++  bool contentTextureHasMips = false;
+   unsigned contentUploaded = ~0u;
+   ComPtr<ID3D11Buffer> constantBuffer;
+   ComPtr<ID3D11SamplerState> sampler;
+@@ -914,6 +960,7 @@ bool InitializeAndRun(GlassInstance* glass) {
+   POINT presentedOrigin{}, renderOrigin{};
+   float presentedOpacity = -1;
+   unsigned presentedFrames = 0;
++  unsigned resizeWaitFrames = 0;
+   unsigned renderedRevision = 0;
+   bool wasVisible = false;
+   const ULONGLONG hiddenWarmupUntil = GetTickCount64() + 2000;
+@@ -1088,6 +1135,19 @@ bool InitializeAndRun(GlassInstance* glass) {
+     }
+     syncPending = false;
+     RefreshLiveLens(glass);
++    const bool frameLensPrecise = glass->lensPrecise.load(std::memory_order_relaxed);
++    const float frameLensX = frameLensPrecise
++        ? glass->lensXf.load(std::memory_order_relaxed)
++        : static_cast<float>(glass->lensX.load(std::memory_order_relaxed));
++    const float frameLensY = frameLensPrecise
++        ? glass->lensYf.load(std::memory_order_relaxed)
++        : static_cast<float>(glass->lensY.load(std::memory_order_relaxed));
++    const float frameLensWidth = frameLensPrecise
++        ? glass->lensWidthf.load(std::memory_order_relaxed)
++        : static_cast<float>((std::max)(1, glass->lensWidth.load(std::memory_order_relaxed)));
++    const float frameLensHeight = frameLensPrecise
++        ? glass->lensHeightf.load(std::memory_order_relaxed)
++        : static_cast<float>((std::max)(1, glass->lensHeight.load(std::memory_order_relaxed)));
+     const int stageWidth = glass->stageWidth.load(std::memory_order_relaxed);
+     const float innerRadius = glass->innerRadius.load(std::memory_order_relaxed);
+     surfaceExtent = SurfaceExtent(glass);
+@@ -1099,9 +1159,12 @@ bool InitializeAndRun(GlassInstance* glass) {
+     // follow the bar without moving or switching canvases on every hover frame.
+     const RECT dockStage = DockFrostedStage(glass);
+     const bool dockFixed = !IsRectEmpty(&dockStage);
+-    keepMovedLensOrigin = stageWidth == 0 && innerRadius <= 0 && (keepMovedLensOrigin || translated);
++    const bool isIsland = glass->studioScope == lume::platform::windows::glass_scope::DynamicIsland;
++    keepMovedLensOrigin = !isIsland && stageWidth == 0 && innerRadius <= 0 && (keepMovedLensOrigin || translated);
+     keepCanvasOrigin = dockFixed || keepMovedLensOrigin;
+-    const RECT nextCanvas = SurfaceCanvasBounds(glass, desktopBounds, dockStage, keepCanvasOrigin ? &surfaceCanvas : nullptr);
++    const bool reuseIslandCanvas = isIsland && !IsRectEmpty(&surfaceCanvas);
++    const RECT nextCanvas = SurfaceCanvasBounds(glass, desktopBounds, dockStage,
++        (keepCanvasOrigin || reuseIslandCanvas) ? &surfaceCanvas : nullptr);
+     const int canvasWidth = keepCanvasOrigin ? nextCanvas.right - nextCanvas.left : 0;
+     const int canvasHeight = keepCanvasOrigin ? nextCanvas.bottom - nextCanvas.top : 0;
+     const bool boundsChanged = !EqualRect(&surfaceCanvas, &nextCanvas);
+@@ -1213,10 +1276,17 @@ bool InitializeAndRun(GlassInstance* glass) {
+     // An explicit lens moves within its owner (with overshoot): size the
+     // buffers for that whole stage at once rather than growing mid-motion.
+     const int stageHeight = glass->stageHeight.load(std::memory_order_relaxed);
++    const int exactWidth = bufferSize(glass->lensWidth, canvasWidth);
++    const int exactHeight = bufferSize(glass->lensHeight, canvasHeight);
++    const bool reuseIslandBuffers = reuseIslandCanvas && !stageWidth && !dockFixed &&
++        bufferWidth >= exactWidth && bufferHeight >= exactHeight &&
++        bufferWidth <= exactWidth * 175 / 100 && bufferHeight <= exactHeight * 175 / 100;
+     const int nextWidth = dockFixed ? bufferSize(0, canvasWidth) : stageWidth
+-        ? (std::max)(bufferWidth, bufferSize(stageWidth + stageWidth / 5)) : nextSize(glass->lensWidth, bufferWidth, surfaceWidth, canvasWidth);
++        ? (std::max)(bufferWidth, bufferSize(stageWidth + stageWidth / 5))
++        : reuseIslandBuffers ? bufferWidth : nextSize(glass->lensWidth, bufferWidth, surfaceWidth, canvasWidth);
+     const int nextHeight = dockFixed ? bufferSize(0, canvasHeight) : stageWidth
+-        ? (std::max)(bufferHeight, bufferSize(stageHeight + stageHeight / 5)) : nextSize(glass->lensHeight, bufferHeight, surfaceHeight, canvasHeight);
++        ? (std::max)(bufferHeight, bufferSize(stageHeight + stageHeight / 5))
++        : reuseIslandBuffers ? bufferHeight : nextSize(glass->lensHeight, bufferHeight, surfaceHeight, canvasHeight);
+     auto* swapChain = frameCanvas->swapChain.Get();
+     const bool resized = nextWidth != frameCanvas->width || nextHeight != frameCanvas->height;
+     if (resized) context->OMSetRenderTargets(0, nullptr, nullptr);
+@@ -1231,6 +1301,7 @@ bool InitializeAndRun(GlassInstance* glass) {
+     // a new image at the old offset now and then: the whole glass jolted by that
+     // frame's motion and back. An explicit lens draws on a fixed origin centred
+     // on its stage, so the offset holds still through the motion.
++    const POINT previousRenderOrigin = renderOrigin;
+     renderOrigin = {currentRegion.left, currentRegion.top};
+     if (keepCanvasOrigin) {
+       renderOrigin = {nextCanvas.left - surfaceLeft, nextCanvas.top - surfaceTop};
+@@ -1240,6 +1311,11 @@ bool InitializeAndRun(GlassInstance* glass) {
+       if (currentRegion.left >= stage.x && currentRegion.top >= stage.y &&
+           currentRegion.right <= stage.x + bufferWidth && currentRegion.bottom <= stage.y + bufferHeight)
+         renderOrigin = stage;  // otherwise (outside its stage) follow the lens
++    } else if (reuseIslandBuffers &&
++               currentRegion.left >= previousRenderOrigin.x && currentRegion.top >= previousRenderOrigin.y &&
++               currentRegion.right <= previousRenderOrigin.x + bufferWidth &&
++               currentRegion.bottom <= previousRenderOrigin.y + bufferHeight) {
++      renderOrigin = previousRenderOrigin;
+     }
+     const int renderLeft = surfaceLeft + renderOrigin.x;
+     const int renderTop = surfaceTop + renderOrigin.y;
+@@ -1280,6 +1356,10 @@ bool InitializeAndRun(GlassInstance* glass) {
+         InflateRect(&stage, captureMargin, captureMargin);
+         UnionRect(&region, &region, &stage);
+         anchoredStage = true;
++      } else if (RECT stage = IslandStageBounds(glass); !IsRectEmpty(&stage)) {
++        InflateRect(&stage, captureMargin, captureMargin);
++        UnionRect(&region, &region, &stage);
++        anchoredStage = true;
+       }
+       if (!anchoredStage) {
+         RECT client{};
+@@ -1324,10 +1404,12 @@ bool InitializeAndRun(GlassInstance* glass) {
+     context->ClearState();
+     contextLock.unlock();
+     if(glass->stop)break;
+-    if (replacingCanvas && !scene.Presentable()) {
++    if ((replacingCanvas || (resized && resizeWaitFrames < 3)) && !scene.Presentable()) {
++      if (resized && !replacingCanvas) ++resizeWaitFrames;
+       WaitForSingleObject(glass->wake->Handle(), 16);
+       continue;
+     }
++    if (scene.Presentable()) resizeWaitFrames = 0;
+     if (!replacingCanvas && GetTickCount64() >= motionUntil) standbyCanvas.reset();
+     const unsigned revision = glass->revision.load();
+     if (presentedFrames >= 2 && GetTickCount64() >= motionUntil && !sceneChanged && !interactionDirty && revision == renderedRevision) {
+@@ -1414,24 +1496,45 @@ bool InitializeAndRun(GlassInstance* glass) {
+     {
+       std::unique_lock<std::mutex> contentLock(glass->contentMutex);
+       if (glass->contentEnabled && glass->contentPixelWidth && glass->contentPixelHeight) {
+-        if (!contentView || glass->contentRevision != contentUploaded) {
++        const bool islandScope = glass->studioScope == lume::platform::windows::glass_scope::DynamicIsland;
++        const float contentScale = GetDpiForWindow(glass->owner) / 96.0f;
++        const float contentWidth = islandScope
++            ? static_cast<float>(glass->contentPixelWidth)
++            : glass->contentRect[2] * contentScale;
++        const float contentHeight = islandScope
++            ? static_cast<float>(glass->contentPixelHeight)
++            : glass->contentRect[3] * contentScale;
++        const float contentLeft = islandScope
++            ? std::round(frameLensX + (frameLensWidth - contentWidth) * 0.5f) - renderLeft
++            : frameLensX + glass->contentRect[0] * contentScale - renderLeft;
++        const float contentTop = islandScope
++            ? std::round(frameLensY) - renderTop
++            : frameLensY + glass->contentRect[1] * contentScale - renderTop;
++        const bool needsMips = !islandScope &&
++            (contentWidth < static_cast<float>(glass->contentPixelWidth) - 1.f ||
++             contentHeight < static_cast<float>(glass->contentPixelHeight) - 1.f);
++        if (!contentView || glass->contentRevision != contentUploaded || (needsMips && !contentTextureHasMips)) {
+           if (!contentView || contentTextureWidth != glass->contentPixelWidth ||
+-              contentTextureHeight != glass->contentPixelHeight) {
++              contentTextureHeight != glass->contentPixelHeight || (needsMips && !contentTextureHasMips)) {
+             contentView.Reset();
+             contentTexture.Reset();
++            contentTextureHasMips = false;
+             D3D11_TEXTURE2D_DESC contentDesc{};
+             contentDesc.Width = glass->contentPixelWidth;
+             contentDesc.Height = glass->contentPixelHeight;
+-            contentDesc.MipLevels = 0;
++            contentDesc.MipLevels = needsMips ? 0u : 1u;
+             contentDesc.ArraySize = 1;
+             contentDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+             contentDesc.SampleDesc.Count = 1;
+-            contentDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+-            contentDesc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
++            contentDesc.BindFlags = needsMips
++                ? (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
++                : D3D11_BIND_SHADER_RESOURCE;
++            contentDesc.MiscFlags = needsMips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u;
+             if (SUCCEEDED(device->CreateTexture2D(&contentDesc, nullptr, contentTexture.GetAddressOf())) &&
+                 SUCCEEDED(device->CreateShaderResourceView(contentTexture.Get(), nullptr, contentView.GetAddressOf()))) {
+               contentTextureWidth = contentDesc.Width;
+               contentTextureHeight = contentDesc.Height;
++              contentTextureHasMips = needsMips;
+             } else {
+               contentView.Reset();
+               contentTexture.Reset();
+@@ -1440,18 +1543,10 @@ bool InitializeAndRun(GlassInstance* glass) {
+           if (contentView) {
+             context->UpdateSubresource(contentTexture.Get(), 0, nullptr, glass->contentPixels.data(),
+                 glass->contentPixelWidth * 4, 0);
+-            context->GenerateMips(contentView.Get());
++            if (contentTextureHasMips) context->GenerateMips(contentView.Get());
+             contentUploaded = glass->contentRevision;
+           }
+         }
+-        const float contentScale = GetDpiForWindow(glass->owner) / 96.0f;
+-        const bool precise = glass->lensPrecise.load();
+-        const float contentLeft = (precise ? glass->lensXf.load() : static_cast<float>(glass->lensX.load())) +
+-            glass->contentRect[0] * contentScale - renderLeft;
+-        const float contentTop = (precise ? glass->lensYf.load() : static_cast<float>(glass->lensY.load())) +
+-            glass->contentRect[1] * contentScale - renderTop;
+-        const float contentWidth = glass->contentRect[2] * contentScale;
+-        const float contentHeight = glass->contentRect[3] * contentScale;
+         // The visual's opacity scales the whole frame; the content's own
+         // opacity is net, so divide that back out.
+         const float frameOpacity = glass->opacity.load();
+@@ -1474,18 +1569,28 @@ bool InitializeAndRun(GlassInstance* glass) {
+         }
+         if (alphaSet && contentAlpha > 0 && contentView && contentWidth >= 1 && contentHeight >= 1) {
+           const D3D11_VIEWPORT contentViewport = {contentLeft, contentTop, contentWidth, contentHeight, 0, 1};
+-          const D3D11_RECT contentScissor = {0, 0, bufferWidth, bufferHeight};
+-          context->RSSetViewports(1, &contentViewport);
+-          context->RSSetScissorRects(1, &contentScissor);
+-          context->OMSetBlendState(overlayBlend.Get(), nullptr, 0xffffffff);
+-          context->PSSetShader(contentShader.Get(), nullptr, 0);
+-          context->PSSetConstantBuffers(1, 1, contentConstants.GetAddressOf());
+-          context->PSSetShaderResources(0, 1, contentView.GetAddressOf());
+-          context->Draw(3, 0);
+-          ID3D11ShaderResourceView* none = nullptr;
+-          context->PSSetShaderResources(0, 1, &none);
+-          context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+-          context->RSSetViewports(1, &viewport);
++          D3D11_RECT contentScissor = {0, 0, bufferWidth, bufferHeight};
++          if (islandScope) {
++            contentScissor.left = (std::max)(0L, static_cast<LONG>(std::floor(frameLensX)) - renderLeft);
++            contentScissor.top = (std::max)(0L, static_cast<LONG>(std::floor(frameLensY)) - renderTop);
++            contentScissor.right = (std::min)(static_cast<LONG>(bufferWidth),
++                static_cast<LONG>(std::ceil(frameLensX + frameLensWidth)) - renderLeft);
++            contentScissor.bottom = (std::min)(static_cast<LONG>(bufferHeight),
++                static_cast<LONG>(std::ceil(frameLensY + frameLensHeight)) - renderTop);
++          }
++          if (contentScissor.left < contentScissor.right && contentScissor.top < contentScissor.bottom) {
++            context->RSSetViewports(1, &contentViewport);
++            context->RSSetScissorRects(1, &contentScissor);
++            context->OMSetBlendState(overlayBlend.Get(), nullptr, 0xffffffff);
++            context->PSSetShader(contentShader.Get(), nullptr, 0);
++            context->PSSetConstantBuffers(1, 1, contentConstants.GetAddressOf());
++            context->PSSetShaderResources(0, 1, contentView.GetAddressOf());
++            context->Draw(3, 0);
++            ID3D11ShaderResourceView* none = nullptr;
++            context->PSSetShaderResources(0, 1, &none);
++            context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
++            context->RSSetViewports(1, &viewport);
++          }
+         }
+       } else if (contentView) {
+         contentView.Reset();
+@@ -1528,6 +1633,7 @@ bool InitializeAndRun(GlassInstance* glass) {
+       presentedOpacity = opacity;
+     }
+     ++presentedFrames;
++    resizeWaitFrames = 0;
+     frameCanvas->fixedOrigin = keepCanvasOrigin;
+     interactionDirty = false;
+     renderedRevision = revision;
+diff --git a/native-rebuild/tests/unit/dynamic_island_test.cpp b/native-rebuild/tests/unit/dynamic_island_test.cpp
+index 411447c3..fa12a2bc 100644
+--- a/native-rebuild/tests/unit/dynamic_island_test.cpp
++++ b/native-rebuild/tests/unit/dynamic_island_test.cpp
+@@ -2237,6 +2237,20 @@ void Scenario(){
+         Check(window.Expanded()&&window.Page()==IslandPage::Music,"idle capsule click opens an empty playback view");
+         SaveFrame(window.Frame(),L"idle-expanded.png");
+         clickCentre();Check(!window.Expanded(),"clicking the idle view again collapses it");
++        {
++            RECT pullStartRect{};GetWindowRect(window.Handle(),&pullStartRect);
++            const int startX=(pullStartRect.right-pullStartRect.left)/2;
++            const int startY=(pullStartRect.bottom-pullStartRect.top)/2;
++            const int pullPx=IslandPx(120,static_cast<int>(GetDpiForWindow(window.Handle())));
++            SendMessageW(window.Handle(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(startX,startY));
++            SendMessageW(window.Handle(),WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(startX,startY+pullPx));
++            RECT pullMidRect{};GetWindowRect(window.Handle(),&pullMidRect);
++            Check((pullMidRect.bottom-pullMidRect.top)>(pullStartRect.bottom-pullStartRect.top),"pulling capsule down expands height immediately while dragging");
++            SendMessageW(window.Handle(),WM_LBUTTONUP,0,MAKELPARAM(startX,startY+pullPx));
++            window.Settle();
++            Check(window.Expanded(),"releasing after pull-down commits expansion");
++            window.Expand(false);window.Settle();
++        }
+         SendMessageW(window.Handle(),WM_MOUSEWHEEL,MAKEWPARAM(0,static_cast<WORD>(-WHEEL_DELTA)),0);window.Settle();
+         Check(window.Expanded()&&window.Page()==IslandPage::Music,"idle capsule wheel opens the same empty playback view");
+         const auto beforeEmptyControls=mediaControls;

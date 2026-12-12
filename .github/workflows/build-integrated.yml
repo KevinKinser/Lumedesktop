@@ -1,0 +1,162 @@
+name: build-integrated-installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: "PR numbers to merge, in order (comma separated)"
+        required: true
+        default: "23,87,59,56,55,33,32,22,7"
+      make_installer:
+        description: "Also build the full Inno Setup installer (slower)"
+        type: boolean
+        default: true
+      node_version:
+        description: "Node version required by build-folia-runtime.ps1"
+        default: "24.15.0"
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    env:
+      UPSTREAM: HloongDev/Lumedesktop
+      OFFICIAL_INSTALLER: https://github.com/HloongDev/Lumedesktop/releases/download/v1.1.6/LumeSetup-1.1.6.exe
+
+    steps:
+      - name: Checkout this kit
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream source (full history for 3-way merges)
+        uses: actions/checkout@v4
+        with:
+          repository: HloongDev/Lumedesktop
+          ref: main
+          fetch-depth: 0
+          path: lume-src
+
+      - name: Merge selected PR refs
+        id: merge
+        shell: bash
+        working-directory: lume-src
+        env:
+          PRS: ${{ inputs.prs || '23,87,59,56,55,33,32,22,7' }}
+        run: bash "$GITHUB_WORKSPACE/scripts/merge-prs.sh"
+
+      - name: Upload merge report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-report
+          path: lume-src/merge-report.txt
+          if-no-files-found: warn
+
+      - name: Setup exact Node version for music runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version || '24.15.0' }}
+
+      - name: Locate MSVC and Inno Setup
+        shell: pwsh
+        run: |
+          $vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $vcvars = Join-Path $vc 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+          "VCVARS=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup 6 ISCC.exe not found on runner' }
+          "LUME_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "VCVARS=$vcvars"
+          Write-Host "LUME_ISCC=$iscc"
+
+      - name: Install innounp
+        shell: pwsh
+        run: |
+          choco install innounp -y --no-progress --limit-output
+          $exe = (Get-Command innounp.exe -ErrorAction SilentlyContinue).Source
+          if (-not $exe) { $exe = 'C:\ProgramData\chocolatey\bin\innounp.exe' }
+          if (-not (Test-Path $exe)) { throw 'innounp.exe unavailable' }
+          "LUME_INNOUNP=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "LUME_INNOUNP=$exe"
+
+      - name: Download official 1.1.6 installer (runtime payloads)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\payload" | Out-Null
+          Invoke-WebRequest -Uri $env:OFFICIAL_INSTALLER -OutFile "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe"
+          Get-Item "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe" | Select-Object Name, Length
+
+      - name: Extract pinned wallpaper runtime from official installer
+        shell: pwsh
+        run: |
+          $repo = "$env:GITHUB_WORKSPACE\lume-src"
+          $extract = Join-Path $repo 'build-artifacts\native-rebuild\official-extract'
+          $dest = Join-Path $repo 'build-artifacts\native-rebuild\wallpaper-runtime'
+          New-Item -ItemType Directory -Force -Path $extract, $dest | Out-Null
+          & $env:LUME_INNOUNP -x -q -b "-d$extract" "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe"
+          foreach ($name in @('mpv.exe','d3dcompiler_43.dll')) {
+            $hit = Get-ChildItem -LiteralPath $extract -Filter $name -Recurse -File | Select-Object -First 1
+            if (-not $hit) { throw "$name not found in official installer" }
+            Copy-Item -LiteralPath $hit.FullName -Destination (Join-Path $dest $name) -Force
+            Write-Host "$name <- $($hit.FullName)"
+          }
+          Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dest 'mpv.exe'), (Join-Path $dest 'd3dcompiler_43.dll') |
+            Select-Object Path, Hash
+
+      - name: Configure and build (MSVC x64)
+        shell: cmd
+        working-directory: lume-src/native-rebuild
+        run: |
+          chcp 65001
+          call "%VCVARS%"
+          cmake --preset windows-release
+          cmake --build --preset windows-release
+
+      - name: Upload portable integrated binaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lume-integrated-portable
+          path: lume-src/build-artifacts/native-rebuild/release/
+          if-no-files-found: warn
+
+      - name: Build full LumeSetup installer
+        if: ${{ inputs.make_installer != false }}
+        continue-on-error: true
+        shell: cmd
+        working-directory: lume-src/native-rebuild
+        run: |
+          chcp 65001
+          call "%VCVARS%"
+          if not exist "%GITHUB_WORKSPACE%\installer-out" mkdir "%GITHUB_WORKSPACE%\installer-out"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\scripts\package-original-pages.ps1 -IncludeWallpaperValidationRuntime -WallpaperValidationOnly -VerificationMode Quick -AllowDirtySource -OutputDirectory "%GITHUB_WORKSPACE%\installer-out"
+
+      - name: Upload installer
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lume-integrated-installer
+          path: installer-out/*.exe
+          if-no-files-found: warn
+
+      - name: Create release with installer
+        if: ${{ inputs.make_installer != false }}
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: integrated-${{ github.run_number }}
+          name: "Lume integrated build #${{ github.run_number }}"
+          body: |
+            Automated integrated build.
+            Merged PRs: ${{ steps.merge.outputs.merged }}
+            Skipped PRs: ${{ steps.merge.outputs.skipped }}
+            Base commit: ${{ steps.merge.outputs.head }}
+            Unsigned build. See README.md for caveats.
+          files: installer-out/*.exe

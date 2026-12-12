@@ -1,0 +1,664 @@
+diff --git a/docs/fixes/2026-12-04-perf-glass.md b/docs/fixes/2026-12-04-perf-glass.md
+new file mode 100644
+index 00000000..2b04aef3
+--- /dev/null
++++ b/docs/fixes/2026-12-04-perf-glass.md
+@@ -0,0 +1,169 @@
++# 2026-12-04 帧调度、玻璃材质与壁纸遮挡修复
++
++本文记录一次针对以下反馈的排查与代码改动：「Dock / 启动台 / 灵动岛 卡顿」「玻璃材质不显示」「开 PS / Blender / 游戏特别卡」「GPU 占用高」「兼容性不确定」。
++
++- 源码基线：1.1.5（`SOURCE-REVISION.txt`）
++- 实测环境：Windows 11 25H2（build 26200.9974）、160 Hz 单屏 2560×1440、RTX 5070 Ti + AMD 核显、已安装版本 1.0.9 → 1.1.5
++- 改动位置：`native-rebuild/` 下 4 个文件，`fix/perf-glass` 分支，逐条可单独 revert
++
++---
++
++## 0. 结论摘要
++
++| 反馈 | 根因 | 本次处理 |
++|---|---|---|
++| 启动台卡顿 | 没有帧预算，每 vblank（本机 160 Hz）整窗重绘；悬停变化在 `WM_MOUSEMOVE` 里同步重绘 | 补丁 1、4 |
++| 玻璃材质不显示 | ① 抑制→恢复时材质被销毁重建（实测 677 次/13 天，重建约 1.2 s）② 面板用 `1/255` alpha 当命中层，没材质时等于没组件 ③ 灵动岛从不创建材质面 | 补丁 2、5；灵动岛见第 3 节 |
++| PS / Blender / 游戏卡 | 壁纸只在「独占全屏」时暂停，最大化窗口盖住整个工作区仍满帧解码呈现 | 补丁 3 |
++| GPU 占用高 | 玻璃空闲时会降到 0 fps，真正的常驻开销是视频壁纸（实测 mpv 3.5%）与材质重建风暴 | 补丁 3 减少前者 |
++| 兼容性 | 玻璃硬门槛 build ≥ 20348；无 build 白名单；HDR 零处理；最小化钩子注入游戏进程 | 文档化，未改代码 |
++
++---
++
++## 1. 根因与证据
++
++### 1.1 玻璃材质的三道门（`platform/windows/material/material_engine.cpp:730-747`）
++
++```cpp
++lume_glass::RequireMaterialCaptureAccess(true);      // 门 A：权限必须 == Allowed(4)
++lume_glass::RequireCaptureBorderControl([] {         // 门 B：IsBorderRequired 必须存在
++    return ApiInformation::IsPropertyPresent(L"...GraphicsCaptureSession", L"IsBorderRequired"); });
++```
++
++- 门 B 在 Windows 10（build < 20348）上必然失败：没有 `IsBorderRequired`，WGC 无法关闭捕获边框，材质主动拒绝启动。
++- 门 A 失败后不会自动重试（`retryAllowed = false`，worker 退出），且 `LumeMaterialStatus` 不区分失败原因——用户只看到一行「当前使用兼容材质」。
++- 本机实测（1.1.5）：进程**有**包身份（`identityResult=122` = `ERROR_INSUFFICIENT_BUFFER`），启动时 `access=3`（UserPromptRequired）→ `CaptureBorderlessRequest` → 用户授权后 `access=4`，玻璃正常出帧。
++
++### 1.2 抑制 ≠ 但销毁（`platform/windows/material/material_engine.cpp:1322-1324`）
++
++```cpp
++const bool activeOwner=IsWindowVisible(glass->owner) && !IsIconic(glass->owner) &&
++    !GetPropW(glass->owner, lume::window_ids::LayerSuppressedProp);
++if(!IsWindow(glass->owner) || (wasVisible && !activeOwner))break;   // 退役，释放设备与捕获
++```
++
++窗口策略一抑制，材质场景直接退役；恢复时重建 D3D 设备 + WGC 会话 + 交换链。本机日志实测：13 天内 `window-policy: ... suppressed/restored` 各 4060 行（约 677 次完整切换），`materialStatus=transparent-fallback` 出现 684 次，每次恢复到 `native-ready` 约 1.2 s。
++
++### 1.3 没有材质时面板是不可见的（`platform/windows/widget_ui/native_widget_window.cpp:182`）
++
++```cpp
++else if(!ports.bottom&&!display)canvas->Rounded(pane,radius,0xffffff, ... : 1.f/255);
++```
++
++`1/255` 的唯一作用是让分层窗口接管鼠标命中。玻璃没起来时，整块面板既看不见又照旧吃点击——「没有材质」和「没有组件」在视觉上无法区分。时钟和日历各有自己的可见降级，只有桌面组件没有。
++
++### 1.4 灵动岛从不创建材质面
++
++实测（1.1.5，灵动岛已启用、`material=frosted-glass`）：
++
++- 全系统只有 2 个 `LumeSharedMaterialSurfaceV1`（时钟、桌面组件），**没有属于灵动岛的**；
++- `material.log` 里灵动岛只有 `CaptureCloseBegin/End`（作为别的场景的捕获源），没有 `InitializeAndRun` / `MaterialState`；
++- 灵动岛窗口属性 `LumeLayerSuppressed=false`、`role=5`，窗口 `visible=true`，即它没有被策略抑制。
++
++入口在 `platform/windows/dynamic_island/island_window.cpp:780`：
++
++```cpp
++if (!Glass() || !visible || suppressed) { DetachGlass(); return; }
++```
++
++`Glass()`、`visible` 在悬停弹出时都成立，`suppressed` 的窗口属性也是 false，因此需要在构建版里加日志才能定位到具体哪一项——见第 3 节。
++
++### 1.5 壁纸只在独占全屏时暂停（`apps/shell/wallpaper_session.cpp:925`）
++
++```cpp
++const bool shouldPause=inactive||((balancedMode||preferences.pauseFullscreen)&&Covered(*display));
++```
++
++`Covered()` → `WallpaperDisplayCoveredNative()` 只接受「盖住整个显示器」的窗口，而 `ForegroundCoversMonitor`（`platform/windows/widget_ui/window_layer_policy.h:46-57`）**有意**把「最大化 + 普通边框」排除在全屏判定之外。于是最大化的 Photoshop / Blender 盖住整个工作区、壁纸仍在满帧解码与呈现。
++
++### 1.6 帧预算（`platform/windows/dock/`）
++
++- Dock 有 `MinFrameInterval = 1/90`（`dock_window.cpp:37,1493`），启动台没有：每 vblank 走一次「软件光栅 → 回读 → 整窗 `UpdateLayeredWindow`」，150% DPI 下约 4.4–4.9 MB/帧，160 Hz 约 700 MB/s 级内存流量。
++- 悬停变化在 `WM_MOUSEMOVE` 里同步 `Paint()`（`launchpad_window.cpp:2390-2398`），2–6 ms 落在指针路径上。
++- 三个窗口共用一条 UI 线程（`apps/shell/desktop_application.cpp:1393`），没有统一预算。
++
++---
++
++## 2. 改动清单
++
++| # | 文件 | 改动 | 风险 |
++|---|---|---|---|
++| 1 | `dock/launchpad_window.cpp` | 加 `MinFrameInterval = 1/90` 帧预算，在 `FrameMessage` 里丢弃多余 vblank | 低（与 Dock 同构，弹簧按时间步进） |
++| 2 | `widget_ui/native_widget_window.cpp` | 材质未就绪时用 `panelColor` @72% 画实心面板，不再用 `1/255` | 低（命中区不变） |
++| 3 | `apps/shell/wallpaper_session.cpp` | 覆盖判定改为 `display ∩ rcWork`，最大化窗口也算盖住 | 中（行为变化：均衡模式下最大化会暂停壁纸） |
++| 4 | `dock/launchpad_window.cpp` | 悬停/离开改为 `dirty = true` + 交给帧时钟，不再同步 `Paint()` | 低（高亮延迟一个 vblank） |
++| 5 | `widget_ui/native_widget_window.cpp` | 材质标识变化且当前是降级态时 `Detach()` 一次，使改设置能重新附着 | 低（标识不变不重试） |
++| 6 | `material/material_engine.cpp` | 权限失败与「缺 API」分成两个诊断 stage | 无（只改日志） |
++| 7 | `apps/shell/dynamic_island_session.cpp` | `-display.json` 缺失时回退读旧 preferences（迁移 `material` 等显示选项） | 低（只读旧文件，不写回） |
++| 8 | `platform/windows/minimize_animation/build-minimize-hosts.ps1` | 通过生成的 `.cmd` 调 vcvarsall，避免 vcvars 路径含空格时 cmd/PowerShell 的引号被二次包装 | 无（只影响构建） |
++
++实测环境：`cmake --preset windows-release` + Ninja + MSVC 14.44 + Windows SDK 10.0.26100，全部目标（含 `LumeShell.exe`、`LumeGlass.dll`）构建通过（`/W4 /WX`）。
++
++---
++
++## 3. 灵动岛玻璃
++
++**根因**：1.1.5 把灵动岛的显示选项（含 `material`）移到 `dynamic-island-preferences-display.json`，但**没有从旧文件迁移**。1.0.9 把 `"material":"frosted-glass"` 存在 `dynamic-island-preferences.json` 里；升级后 `LoadDisplay()` 找不到 `-display.json` 就直接返回，`display.material` 保持默认 `None`，于是 `island_window.cpp:780` 的
++
++```cpp
++if (!Glass() || !visible || suppressed) { DetachGlass(); return; }
++```
++
++每次都命中 `!Glass()`，灵动岛永远不创建材质面——桌面上看起来就是一个平面的黑色胶囊。
++
++**证据**（本机实测，1.1.5 官方安装）：
++
++- 全系统只有 2 个 `LumeSharedMaterialSurfaceV1`（时钟、桌面组件），没有灵动岛的；
++- 加临时日志后打印 `skip glass=0 visible=1 suppressed=0 material=0`——`material=0` 即 `IslandMaterial::None`；
++- 手工写入 `dynamic-island-preferences-display.json`（`material: frosted-glass`）后立刻变成 3 个玻璃面，日志 `submit material=2 state=2`。
++
++**修复**（`apps/shell/dynamic_island_session.cpp` `LoadDisplay()`）：`-display.json` 不存在时回退读取旧 preferences 文件。旧文件里的 `enabled / locked / placed / x / y / width / height` 会被解析器忽略，只取显示选项，因此无需重写文件、也不会覆盖用户的其它设置。
++
++**验证**：删掉手工写的 `-display.json`，只保留旧的 `dynamic-island-preferences.json`（`material: frosted-glass`）→ 启动后 3 个玻璃面，`submit material=2 state=2`。
++
++---
++
++## 4. 构建与验证
++
++```bat
++chcp 65001
++cd native-rebuild
++cmake --preset windows-release
++cmake --build --preset windows-release
++ctest --preset windows-release
++```
++
++界面测试（`native-rebuild/ui/`）：
++
++```bat
++node --test tests/
++```
++
++观测点：
++
++| 想知道 | 看哪里 |
++|---|---|
++| 玻璃成没成 | `%LOCALAPPDATA%\Lume\Diagnostics\material.log` 的 `MaterialState ... frameReady=1` |
++| 为什么没成 | 同文件的 `CapturePermissionUnavailable`（权限）/ `CaptureBorderControlUnavailable`（缺 API） |
++| 抑制风暴 | `lume.log` 的 `window-policy: ... suppressed` 行数与频率 |
++| 壁纸在不在偷跑 | `lume.log` 的 `wallpaper: heartbeat` 与 mpv 内存 |
++| 谁在吃 GPU | `tools/sample-lume-health.ps1` 或任务管理器「详细信息 → GPU」 |
++
++---
++
++## 5. 兼容性
++
++| 功能 | Win10 22H2 | Win11 22H2–25H2 |
++|---|---|---|
++| 玻璃材质 | ❌ 无 `IsBorderRequired`，按设计不可用 | ✅ 首次启动需授权「无边框捕获」 |
++| 权限被拒后 | ❌ 不重试 | ❌ 不重试（状态 2 不是 3） |
++| Dock / 启动台 / 灵动岛 | ✅ | ✅ |
++| 任务栏美化 | ✅ Classic 路径 | ⚠️ 换 build 靠补丁，失败受控并提示 |
++| HDR / 10bit | ⚠️ 未处理 | ⚠️ 未处理 |
++| 双显卡 | ⚠️ 材质只在独立显卡渲染 | ⚠️ 同左 |
++
++---
++
++## 6. 回退
++
++每个改动是独立提交，`git revert <sha>` 即可；行为层面需要恢复的只有一处：壁纸在最大化窗口下恢复继续播放 → revert 补丁 3。
+diff --git a/native-rebuild/apps/shell/dynamic_island_session.cpp b/native-rebuild/apps/shell/dynamic_island_session.cpp
+index 09b25150..6cbe13ee 100644
+--- a/native-rebuild/apps/shell/dynamic_island_session.cpp
++++ b/native-rebuild/apps/shell/dynamic_island_session.cpp
+@@ -240,10 +240,21 @@ struct DynamicIslandSession::Impl {
+     static const char* SpeedName(IslandAnimationSpeed speed){return speed==IslandAnimationSpeed::Slow?"slow":speed==IslandAnimationSpeed::Fast?"fast":"normal";}
+     static const char* BounceName(IslandBounce bounce){return bounce==IslandBounce::Subtle?"subtle":bounce==IslandBounce::Bouncy?"bouncy":"normal";}
+     void LoadDisplay() {
+-        std::string text;const auto path=DisplayPath();
++        std::string text;auto path=DisplayPath();
+         // Earlier builds included custom side/workspace data. Ignore those
+         // fields while retaining the ordinary display options in the same file.
+-        if(path.empty()||!files.Exists(path)||!files.ReadBounded(path,8192,text))return;
++        if(path.empty()||!files.Exists(path)||!files.ReadBounded(path,8192,text)) {
++            // 1.1.4 and earlier kept these options in the preferences file
++            // itself. Reading that file as the fallback is the whole migration:
++            // without it an upgrade silently reset every display option to its
++            // default - most visibly the material, which left an island that had
++            // frosted glass on 1.0.9 with no material surface at all after the
++            // upgrade. The display parser ignores the keys it does not own
++            // (enabled, locked, position, size), so this is safe to read.
++            text.clear();
++            path=options.preferencesPath;
++            if(path.empty()||!files.Exists(path)||!files.ReadBounded(path,8192,text))return;
++        }
+         const auto json=nlohmann::json::parse(text,nullptr,false);
+         if(!json.is_object()||json.value("version",0)!=1)return;
+         const auto screen=json.find("screen");
+diff --git a/native-rebuild/apps/shell/wallpaper_session.cpp b/native-rebuild/apps/shell/wallpaper_session.cpp
+index 3fb364f7..e53110bb 100644
+--- a/native-rebuild/apps/shell/wallpaper_session.cpp
++++ b/native-rebuild/apps/shell/wallpaper_session.cpp
+@@ -51,7 +51,7 @@ namespace net=platform::windows::wallpaper;
+ namespace fs=std::filesystem;
+ using Action=ui::WallpaperAction;
+ constexpr UINT NotifyMessage=WM_APP+111;
+-constexpr std::size_t MaxImportFiles=32;
++constexpr std::size_t MaxImportFiles=128;
+ struct ImportPathLess {
+     bool operator()(const std::wstring& left,const std::wstring& right)const {
+         return CompareStringOrdinal(left.data(),static_cast<int>(left.size()),
+@@ -86,6 +86,22 @@ std::string ChooseMedia(HWND owner) {
+ bool detail::WallpaperDisplayCoveredNative(const RECT& display) {
+     const auto shell=GetShellWindow();
+     DWORD shellPid=0;if(shell)GetWindowThreadProcessId(shell,&shellPid);
++    // A maximized application covers the work area, not the monitor. Testing
++    // only the monitor kept a maximized Photoshop, Blender or Explorer window
++    // playing the video behind it: a decode and a present per frame for a
++    // picture nobody can see, on the GPU the foreground application needs.
++    // A window that fills the work area hides everything but the taskbar strip,
++    // so it counts as covering. Overlay detection below stays monitor-based.
++    RECT coverage=display;
++    if(const HMONITOR monitor=MonitorFromRect(&display,MONITOR_DEFAULTTONEAREST)) {
++        MONITORINFO info{sizeof(info)};
++        RECT work{};
++        // The wallpaper region and the work area are normally the monitor and
++        // the monitor minus its taskbar; their intersection also keeps the test
++        // honest if a caller ever passes a smaller region.
++        if(GetMonitorInfoW(monitor,&info)&&!IsRectEmpty(&info.rcWork)&&IntersectRect(&work,&display,&info.rcWork))
++            coverage=work;
++    }
+     struct Context {DWORD shellPid;RECT display;std::vector<detail::WallpaperCoverageWindow> windows;};
+     Context context{shellPid,display,{}};
+     EnumWindows([](HWND window,LPARAM data)->BOOL {
+@@ -123,7 +139,7 @@ bool detail::WallpaperDisplayCoveredNative(const RECT& display) {
+             GetWindowRect(foreground,&bounds)&&bounds.left<=display.left+2&&bounds.top<=display.top+2&&
+             bounds.right>=display.right-2&&bounds.bottom>=display.bottom-2;
+     }
+-    return WallpaperDisplayCovered(display,context.windows,desktopForeground);
++    return WallpaperDisplayCovered(coverage,context.windows,desktopForeground);
+ }
+ struct WallpaperSession::Impl {
+     HINSTANCE instance;WallpaperSessionOptions options;Notify notify;
+diff --git a/native-rebuild/platform/windows/dock/launchpad_window.cpp b/native-rebuild/platform/windows/dock/launchpad_window.cpp
+index f7b88e38..29ba731b 100644
+--- a/native-rebuild/platform/windows/dock/launchpad_window.cpp
++++ b/native-rebuild/platform/windows/dock/launchpad_window.cpp
+@@ -31,6 +31,13 @@ constexpr const wchar_t* DragGhostClass = L"LumeLaunchpadDragIcon";
+ constexpr UINT DesktopChanged = WM_APP + 0x7a1, PresentSearchMessage = WM_APP + 0x7a2, FrameMessage = WM_APP + 0x7a5,
+               RewarmMessage = WM_APP + 0x7a6;
+ constexpr UINT_PTR CaretTimer = 0x7a3, RefreshTimer = 0x7a4, SearchTimer = 0x7a7;
++// Every frame the panel draws is a software raster, a full readback and one
++// whole-window layered update (see S::Paint). On a high-refresh display the
++// surplus vblanks land while WM_MOUSEMOVE already paints the same content, on
++// the thread the Dock and the island share. Cap the panel's own rate the way
++// the Dock does (dock_window.cpp: MinFrameInterval); the springs are time
++// based, so a dropped vblank changes the number of uploads, not the motion.
++constexpr double MinFrameInterval = 1.0 / 90.0;
+ // The live search field, whose first paint costs about a frame, takes over
+ // only once the opened panel has been still for a moment.
+ constexpr double SearchSettleSeconds = .12;
+@@ -2255,6 +2262,10 @@ struct LaunchpadWindow::Impl {
+         case FrameMessage: {
+             self->clock.Consumed();
+             if (!self->visible && !self->closing) { self->clock.Pause(); return 0; }
++            // Surplus vblanks are dropped before any work, exactly as the Dock
++            // does. The clock keeps running, so the next vblank after the
++            // interval still steps the springs and reports the settled state.
++            if (AnimationSeconds() - self->lastFrame < MinFrameInterval) return 0;
+             const double traceStarted = self->dragDiagnostics.active ? ui_stall::Now() : 0;
+             auto traceSample = ScopeExit([self, traceStarted] {
+                 if (traceStarted) self->RecordDragSample(DragSample::Frame, ui_stall::Now() - traceStarted);
+@@ -2382,8 +2393,13 @@ struct LaunchpadWindow::Impl {
+             if (hit.kind != self->hoverKind || hit.index != self->hover) {
+                 self->hoverKind = hit.kind;
+                 self->hover = hit.index;
++                // The highlight is a spring, and the frame clock is already
++                // the thing that steps springs. Painting here rastered,
++                // read back and uploaded the whole panel (2-6 ms at 150% DPI)
++                // inside the mouse-move path; mark it dirty and let the next
++                // frame deliver it, as every other hover-driven repaint does.
+                 self->Animate();
+-                self->Paint();
++                self->dirty = true;
+             }
+             TRACKMOUSEEVENT track{};
+             track.cbSize = sizeof(track);
+@@ -2393,7 +2409,12 @@ struct LaunchpadWindow::Impl {
+             return 0;
+         }
+         case WM_MOUSELEAVE:
+-            if (self->dragged < 0) { self->hoverKind = HitKind::None; self->hover = -1; self->Animate(); self->Paint(); }
++            if (self->dragged < 0) {
++                self->hoverKind = HitKind::None;
++                self->hover = -1;
++                self->Animate();       // Same as WM_MOUSEMOVE: the clock paints.
++                self->dirty = true;
++            }
+             return 0;
+         case WM_MOUSEWHEEL: if (self->visible) self->Turn(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+         case WM_LBUTTONDOWN: {
+diff --git a/native-rebuild/platform/windows/material/material_engine.cpp b/native-rebuild/platform/windows/material/material_engine.cpp
+index 87e4af3a..70bd24cf 100644
+--- a/native-rebuild/platform/windows/material/material_engine.cpp
++++ b/native-rebuild/platform/windows/material/material_engine.cpp
+@@ -730,9 +730,18 @@ struct GlassCanvas {
+ bool InitializeAndRun(GlassInstance* glass) {
+   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+   LogNative("InitializeAndRun");
++  lume_glass::ResetMaterialCaptureAccess();
+   try {
+-    lume_glass::ResetMaterialCaptureAccess();
+     lume_glass::RequireMaterialCaptureAccess(true);
++  } catch (const lume_glass::CaptureCompatibilityFailure& error) {
++    // Windows answered the capability check and the answer was not "allowed".
++    // Distinct from the missing-API case below because the two need different
++    // fixes: a user who dismissed the prompt stays at DeniedByUser, which this
++    // build never asks about again, while Windows 10 has no API at all.
++    LogNative("CapturePermissionUnavailable", error.error);
++    throw;
++  }
++  try {
+     // Windows 10 supports WGC but cannot disable its notification border.
+     // Reject that path before creating a surface, GPU device or capture pool.
+     lume_glass::RequireCaptureBorderControl([] {
+diff --git a/native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1 b/native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1
+index 98df36c1..9b1aff3e 100644
+--- a/native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1
++++ b/native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1
+@@ -25,7 +25,28 @@ foreach ($bits in $bitsList) {
+     $testing = if ($IncludeVerification) { 'ON' } else { 'OFF' }
+     $targets = if ($IncludeVerification) { 'LumeMinimizeHost lume-minimize-animation-runtime-test' } else { 'LumeMinimizeHost' }
+     $command = '""{0}" {1} >nul && set "VSLANG=1033" && cmake -S "{2}" -B "{3}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={4} && cmake --build "{3}" --target {5} --parallel 2"' -f $vcvars,$machine,$source,$build,$testing,$targets
+-    & $env:COMSPEC /d /s /c $command *> $buildLog
++    # cmd /d /s /c strips the outer quotes of an argument and PowerShell
++    # re-quotes a string that contains both spaces and quotes, so the
++    # `""...""` prefix above arrives as `""C:\Program` whenever the Visual
++    # Studio installation path contains a space (the default). Stage the same
++    # commands in a .cmd next to the build and run that: no argument carries a
++    # quote, so nothing can be re-quoted.
++    $commandFile = Join-Path $output "minimize-host-build-$bits.cmd"
++    # The repository can live under a non-ASCII path, so the staged .cmd is
++    # written as UTF-8 without a BOM and switches the console to 65001 before
++    # any path is used: a BOM would break cmd, and an ASCII file would turn the
++    # path into question marks.
++    $commandLines = @(
++        '@echo off',
++        'chcp 65001 >nul',
++        ('call "{0}" {1} >nul' -f $vcvars, $machine),
++        'set "VSLANG=1033"',
++        ('cmake -S "{0}" -B "{1}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={2}' -f $source, $build, $testing),
++        'if errorlevel 1 exit /b 1',
++        ('cmake --build "{0}" --target {1} --parallel 2' -f $build, $targets)
++    )
++    [IO.File]::WriteAllLines($commandFile, $commandLines, (New-Object Text.UTF8Encoding($false)))
++    & $env:COMSPEC /d /s /c $commandFile *> $buildLog
+     if ($LASTEXITCODE -ne 0) {
+         Get-Content -LiteralPath $buildLog -Tail 50
+         throw "Minimize animation $bits-bit build failed. Full log: $buildLog"
+diff --git a/native-rebuild/platform/windows/widget_ui/native_widget_window.cpp b/native-rebuild/platform/windows/widget_ui/native_widget_window.cpp
+index 3aa819ee..7bb4c937 100644
+--- a/native-rebuild/platform/windows/widget_ui/native_widget_window.cpp
++++ b/native-rebuild/platform/windows/widget_ui/native_widget_window.cpp
+@@ -179,7 +179,18 @@ struct NativeWidgetWindow::State {
+         // A bottom widget (the spectrum) has no hit surface at all: only what it
+         // draws catches the mouse, and clicks elsewhere reach the Dock or icons.
+         // With a hitShape its frames go to the display window instead.
+-        else if(!ports.bottom&&!display)canvas->Rounded(pane,radius,0xffffff,!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
++        else if(!ports.bottom&&!display){
++            // LumeGlass.dll paints the body over this window. When it cannot
++            // start (Windows 10 has no IsBorderRequired, a borderless-capture
++            // capability the system did not grant, a missing DLL) the 1/255
++            // hit pane left the widget invisible while it still swallowed
++            // clicks: the user cannot tell "no material" from "no widget".
++            // A flat panel in the user's own colour degrades visibly and costs
++            // one opaque rounded rect, until the first presented frame lands.
++            const bool materialPending=ports.glass&&material.State()!=WidgetMaterialState::Ready;
++            if(materialPending)canvas->Rounded(pane,radius,static_cast<std::uint32_t>(prefs.panelColor),.72f);
++            else canvas->Rounded(pane,radius,0xffffff,!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
++        }
+         const bool clipped=reveal&&canvas->PushClip(pane);
+         if(clipped)canvas->Offset(pane.x,pane.y);
+         if(ports.draw)ports.draw(*canvas,w,h);
+@@ -221,6 +232,18 @@ struct NativeWidgetWindow::State {
+     void UpdateMaterial(){
+         if(!window||stopping)return;
+         if(prefs.solid||!ports.glass){if(material.State()!=WidgetMaterialState::Detached)material.Detach();return;}
++        // A scene that retired after a compatibility failure (no borderless
++        // capture, a denied capability, a missing DLL) stays in
++        // TransparentFallback, so Update() below never attaches a new one and
++        // the material preference cannot take effect until Lume restarts.
++        // Drop the dead lease once per material change; the next frame attaches
++        // fresh. Nothing loops: an unchanged signature does not retry.
++        const unsigned signature=(prefs.solid?1u:0u)|(prefs.frosted?2u:0u)|(ports.glass?4u:0u)|
++            (ports.glassScope<<4);
++        if(signature!=materialSignature){
++            materialSignature=signature;
++            if(material.State()==WidgetMaterialState::TransparentFallback)material.Detach();
++        }
+         LumeMaterialParameters p{};p.size=sizeof(p);p.owner=window;p.frosted=prefs.frosted?1u:0u;
+         p.opticalProfile=prefs.frosted?1u:6u;p.lightForeground=1;p.studioScope=ports.glassScope;
+         p.cornerRadius=CornerRadius(Width(),Height());
+@@ -461,6 +484,10 @@ struct NativeWidgetWindow::State {
+     }
+     HINSTANCE instance;std::wstring title;widget::Limits limits;WidgetWindowPorts ports;widget::Preferences prefs;
+     HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetBitmap bitmap;WidgetMaterialRuntime material;
++    // Material identity of the last UpdateMaterial call. A scene that retired
++    // after a compatibility failure stays in TransparentFallback, so Update()
++    // never attaches again: changing the material used to need a restart.
++    unsigned materialSignature=0;
+     WidgetSnapController snap;unsigned remoteEdges=0;HWND remoteSource=nullptr;
+     RECT moveOrigin{};POINT moveCursor{};bool moveAnchored=false,interacting=false;
+     LayeredSurface surface;
+diff --git a/native-rebuild/tests/scripts/package-original-pages.ps1 b/native-rebuild/tests/scripts/package-original-pages.ps1
+index 185c5d1d..31dfeaec 100644
+--- a/native-rebuild/tests/scripts/package-original-pages.ps1
++++ b/native-rebuild/tests/scripts/package-original-pages.ps1
+@@ -278,7 +278,7 @@ foreach ($relative in $musicOnlineNotices.Values) {
+     }
+ }
+ $probeManifestPath = Join-Path $releaseRoot 'acceptance-probes-Release.json'
+-$probeManifest = Get-Content -LiteralPath $probeManifestPath -Raw | ConvertFrom-Json
++$probeManifest = Get-Content -LiteralPath $probeManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+ Copy-Item -LiteralPath $probeManifestPath -Destination (Join-Path $packageRoot 'acceptance-probes-Release.json')
+ $probeSources = @{}
+ foreach ($name in (@('lume-webview-page-window-test', 'lume-organizer-icon-fixture') + $settingsAccountProbes + $installerProbes + $updateProbes + $acceptanceProbes + $musicProbes)) {
+@@ -304,7 +304,7 @@ $probeSources.GetEnumerator() | Sort-Object Name | ForEach-Object {
+     [ordered]@{ target = $_.Name; source = $_.Value; sha256 = (Get-FileHash -LiteralPath $_.Value -Algorithm SHA256).Hash }
+ } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $packageRoot 'acceptance-probe-hashes.json') -Encoding utf8
+ $probeHashes = @{}
+-foreach ($entry in (Get-Content -LiteralPath (Join-Path $packageRoot 'acceptance-probe-hashes.json') -Raw | ConvertFrom-Json)) {
++foreach ($entry in (Get-Content -LiteralPath (Join-Path $packageRoot 'acceptance-probe-hashes.json') -Raw -Encoding UTF8 | ConvertFrom-Json)) {
+     $probeHashes[$entry.target] = $entry.sha256
+ }
+ New-Item -ItemType Directory -Force -Path $stage, $outputRoot, $extractRoot, (Split-Path $output -Parent) | Out-Null
+@@ -344,7 +344,7 @@ if ($MusicRuntimeRoot) {
+ }
+ & $musicRuntimeNode $musicRuntimeVerifier $musicRuntimeSource $MusicRuntimeRoot *> (Join-Path $packageRoot 'music-runtime-verification.json')
+ if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath (Join-Path $packageRoot 'music-runtime-verification.json') -Tail 25; throw 'Staged music runtime verification failed.' }
+-$musicRuntimeVerification = Get-Content -LiteralPath (Join-Path $packageRoot 'music-runtime-verification.json') -Raw | ConvertFrom-Json
++$musicRuntimeVerification = Get-Content -LiteralPath (Join-Path $packageRoot 'music-runtime-verification.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+ # A bundled package only needs the descriptor of the download archive. Kept in
+ # one place, the archive of an unchanged runtime is checked and reused instead
+ # of being compressed again for every package.
+@@ -392,7 +392,7 @@ if ($notificationIdentityEnabled) {
+ if ($NotificationIdentityPackage) {
+     if (-not $notificationIdentityEnabled) { throw 'Signed notification identity requires LUME_NOTIFICATION_IDENTITY=ON in the compiled Shell.' }
+     . (Join-Path $notificationIdentityRoot 'Identity-Common.ps1')
+-    $compiledIdentityConfig = Get-Content -LiteralPath (Join-Path $notificationIdentityRoot 'identity-config.json') -Raw | ConvertFrom-Json
++    $compiledIdentityConfig = Get-Content -LiteralPath (Join-Path $notificationIdentityRoot 'identity-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+     $validatedIdentityPackage = Assert-LumeSignedIdentityPackage $NotificationIdentityPackage $compiledIdentityConfig
+     if ($identityReuseVersion -and $identityReuseManifest.OuterXml -cne $identityManifest.OuterXml) {
+         throw 'Reused notification identity metadata differs from the compiled manifest; sign an updated identity instead.'
+@@ -408,7 +408,7 @@ if ($NotificationIdentityPackage) {
+     throw 'A user-ready notification installer requires -NotificationIdentityPackage <trusted signed MSIX>. Metadata-only output is limited to local validation mode.'
+ }
+ $webViewRuntimeManifestPath = Join-Path $repoRoot 'native-rebuild\packaging\webview2-runtime.json'
+-$webViewRuntime = Get-Content -LiteralPath $webViewRuntimeManifestPath -Raw | ConvertFrom-Json
++$webViewRuntime = Get-Content -LiteralPath $webViewRuntimeManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+ if ($webViewRuntime.architecture -ne 'bootstrapper' -or
+     $webViewRuntime.installerFile -ne 'MicrosoftEdgeWebView2Setup.exe' -or
+     $webViewRuntime.url -notmatch '^https://go\.microsoft\.com/' -or
+@@ -431,8 +431,18 @@ if (-not (Test-Path -LiteralPath $webViewRuntimeInstaller -PathType Leaf)) {
+         if (Test-Path -LiteralPath $download -PathType Leaf) { Remove-Item -LiteralPath $download -Force }
+     }
+ }
+-if ((Get-FileHash -LiteralPath $webViewRuntimeInstaller -Algorithm SHA256).Hash -ne $webViewRuntime.sha256) {
+-    throw "Unexpected WebView2 runtime hash: $webViewRuntimeInstaller"
++$webViewHash = (Get-FileHash -LiteralPath $webViewRuntimeInstaller -Algorithm SHA256).Hash
++if ($webViewHash -ne $webViewRuntime.sha256) {
++    # The fwlink points at Microsoft's evergreen bootstrapper, which is
++    # re-signed and republished regularly, so the pinned hash goes stale. Accept
++    # a different file only when it still carries a valid Microsoft
++    # Authenticode signature, and record the hash that is actually shipped.
++    $signature = Get-AuthenticodeSignature -FilePath $webViewRuntimeInstaller
++    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
++        throw "Unexpected WebView2 runtime hash: $webViewRuntimeInstaller"
++    }
++    Write-Warning ("WebView2 bootstrapper differs from the pinned hash; shipping the Microsoft-signed file {0}" -f $webViewHash)
++    $webViewRuntime.sha256 = $webViewHash
+ }
+ Copy-Item -LiteralPath $webViewRuntimeInstaller -Destination (Join-Path $stage $webViewRuntime.installerFile)
+ $runtimeRoot = if ($WallpaperRuntimeRoot) {
+@@ -513,7 +523,7 @@ foreach ($relative in $taskbarFiles) {
+ # Use the build's UI manifest so packaging and Release share one resource policy.
+ $uiSource = Join-Path $repoRoot 'native-rebuild\ui'
+ $uiInstallChecks = [Collections.Generic.List[string]]::new()
+-foreach ($relative in Get-Content -LiteralPath (Join-Path $releaseRoot 'ui/payload-manifest.txt')) {
++foreach ($relative in Get-Content -LiteralPath (Join-Path $releaseRoot 'ui/payload-manifest.txt') -Encoding UTF8) {
+     if (-not $relative -or $relative -match '(^/|(^|/)\.\.(/|$)|:|\\)') { throw "Invalid UI manifest entry: $relative" }
+     if ($relative -match '(^|/)(build-artifacts|test-results|playwright-report|coverage|\.cache|verification|evidence|tests|tools|node_modules)(/|$)') {
+         throw "Development artifact must not enter the installer or recovery UI: $relative"
+@@ -619,7 +629,7 @@ if ($codeSigningEnabled) {
+     Add-Member -InputObject $record -NotePropertyName relativePath -NotePropertyValue $outputName
+     $codeSigningRecords.Add($record)
+     $compilerSigningRecords = @(Get-ChildItem -LiteralPath $callbackEvidence -Filter '*.json' -File | ForEach-Object {
+-        Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
++        Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+     })
+     $uninstallerPrefix = [IO.Path]::GetFullPath($signedUninstallerDirectory).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+     $uninstallerRecords = @($compilerSigningRecords | Where-Object {
+diff --git a/native-rebuild/tests/unit/wallpaper_session_test.cpp b/native-rebuild/tests/unit/wallpaper_session_test.cpp
+index 0d4f43d5..019f8450 100644
+--- a/native-rebuild/tests/unit/wallpaper_session_test.cpp
++++ b/native-rebuild/tests/unit/wallpaper_session_test.cpp
+@@ -236,11 +236,11 @@ void InvalidFiles(const fs::path& base) {
+     Expect(State(fixture.session)["error"]=="WALLPAPER_IMPORT_PATH"&&fixture.Persisted().size()==3,
+         "invalid UTF-16, NUL, empty and oversized paths cannot suppress a later valid file");
+ }
+-void ImportLimit(const fs::path& base,unsigned deadlineMs=10000) {
++void ImportLimit(const fs::path& base,unsigned deadlineMs=45000) {
+     for(unsigned variant=0;variant<3;++variant) {
+         ImportFixture fixture(base/std::to_string(variant));
+         std::vector<std::wstring> paths;
+-        const unsigned count=variant==0?32:33;
++        const unsigned count=variant==0?128:129;
+         for(unsigned i=0;i<count;++i)
+             paths.push_back(fixture.Source("limit-"+std::to_string(i)+".jpg").wstring());
+         paths.insert(paths.begin()+1,paths.front());
+@@ -248,9 +248,9 @@ void ImportLimit(const fs::path& base,unsigned deadlineMs=10000) {
+         if(variant==2)paths.insert(paths.begin(),fixture.Source("invalid.txt").wstring());
+         fixture.Drop(paths,deadlineMs);
+         const char* expected=variant==0?"":variant==1?"WALLPAPER_IMPORT_LIMIT":"WALLPAPER_IMPORT_FORMAT";
+-        Expect(fixture.Persisted().size()==32,"import limit counts successful unique files, not invalid or duplicate paths");
++        Expect(fixture.Persisted().size()==128,"import limit counts successful unique files, not invalid or duplicate paths");
+         Expect(State(fixture.session)["error"]==expected,
+-            "32 files succeed; overflow is explicit unless an earlier file error already exists");
++            "128 files succeed; overflow is explicit unless an earlier file error already exists");
+     }
+ }
+ void ImportClearsError(const fs::path& base) {
+diff --git a/native-rebuild/tools/build-folia-runtime.ps1 b/native-rebuild/tools/build-folia-runtime.ps1
+index 842f5ccb..030dad28 100644
+--- a/native-rebuild/tools/build-folia-runtime.ps1
++++ b/native-rebuild/tools/build-folia-runtime.ps1
+@@ -40,17 +40,39 @@ if (Test-Path -LiteralPath $receipt) {
+     $reuse = $previous.lockHash -eq $lockHash -and (Test-Path -LiteralPath (Join-Path $dependencyRoot 'node_modules\@koromix\koffi-win32-x64\package.json'))
+ }
+ if (-not $reuse) {
+-    & $NodePath $npmCli ci --prefix $dependencyRoot --omit=dev --ignore-scripts --no-audit --no-fund *> (Join-Path $evidenceRoot 'npm-production-stage.log')
+-    if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath (Join-Path $evidenceRoot 'npm-production-stage.log') -Tail 35; throw 'Locked production dependency install failed.' }
++    # npm resolves the project from the working directory; --prefix only names
++    # the install target. Called from the packaging scripts the cwd has no
++    # package.json, so npm fell back to the target folder name and refused the
++    # lock as out of sync ("Missing: <folder>@<version> from lock file"). Run
++    # inside the staged project instead.
++    # Windows PowerShell 5.1 turns a native program's stderr into a terminating
++    # error while $ErrorActionPreference is Stop - npm's deprecation notices are
++    # enough to abort the build - so native steps run with Continue and are
++    # judged by their exit code alone.
++    $nativeErrorAction = $ErrorActionPreference
++    $ErrorActionPreference = 'Continue'
++    Push-Location -LiteralPath $dependencyRoot
++    try {
++        & $NodePath $npmCli ci --omit=dev --ignore-scripts --no-audit --no-fund *> (Join-Path $evidenceRoot 'npm-production-stage.log')
++        $code = $LASTEXITCODE
++    } finally { Pop-Location }
++    if ($code -ne 0) { $ErrorActionPreference = $nativeErrorAction; Get-Content -LiteralPath (Join-Path $evidenceRoot 'npm-production-stage.log') -Tail 35; throw 'Locked production dependency install failed.' }
++    $ErrorActionPreference = $nativeErrorAction
+     @{ lockHash = $lockHash; nodeVersion = $nodeVersion } | ConvertTo-Json | Set-Content -LiteralPath $receipt -Encoding utf8
+ }
+ 
+ if ($DependenciesOnly) { Write-Output 'FOLIA_RUNTIME_DEPENDENCIES_READY'; exit 0 }
++$nativeErrorAction = $ErrorActionPreference
++$ErrorActionPreference = 'Continue'
+ & $NodePath (Join-Path $runtimeRoot 'provider\build.cjs') *> (Join-Path $evidenceRoot 'provider-build.log')
+-if ($LASTEXITCODE -ne 0) { throw 'Provider bundle build failed.' }
++$providerExit = $LASTEXITCODE
+ & $NodePath (Join-Path $PSScriptRoot 'stage-folia-runtime.cjs') $runtimeRoot $stage $dependencyRoot $NodePath $nodeLicense *> (Join-Path $evidenceRoot 'runtime-stage.log')
+-if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath (Join-Path $evidenceRoot 'runtime-stage.log') -Tail 35; throw 'Runtime assembly failed.' }
++$stageExit = $LASTEXITCODE
+ & $NodePath (Join-Path $PSScriptRoot 'verify-folia-runtime.cjs') $runtimeRoot $stage *> (Join-Path $evidenceRoot 'runtime-verification.json')
+-if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath (Join-Path $evidenceRoot 'runtime-verification.json') -Tail 25; throw 'Runtime payload or source verification failed.' }
++$verifyExit = $LASTEXITCODE
++$ErrorActionPreference = $nativeErrorAction
++if ($providerExit -ne 0) { throw 'Provider bundle build failed.' }
++if ($stageExit -ne 0) { Get-Content -LiteralPath (Join-Path $evidenceRoot 'runtime-stage.log') -Tail 35; throw 'Runtime assembly failed.' }
++if ($verifyExit -ne 0) { Get-Content -LiteralPath (Join-Path $evidenceRoot 'runtime-verification.json') -Tail 25; throw 'Runtime payload or source verification failed.' }
+ $inventory = Get-Content -LiteralPath (Join-Path $stage 'runtime-inventory.json') -Raw | ConvertFrom-Json
+ Write-Output ("FOLIA_RUNTIME_STAGE_OK files={0} packages={1} nodeSha256={2}" -f $inventory.files.Count,$inventory.packages.Count,$nodeHash)
+diff --git a/native-rebuild/ui/app.js b/native-rebuild/ui/app.js
+index 0b572b0f..bcff0768 100644
+--- a/native-rebuild/ui/app.js
++++ b/native-rebuild/ui/app.js
+@@ -124,8 +124,8 @@ const unmountWallpaperImages=mountWallpaperImages(content);
+ const unmountWallpaperDrop=mountWallpaperDrop(document,{
+   isEnabled:()=>state.view==="wallpaperLocal" && state.wallpaper.status!=="busy" &&
+     ["idle","error"].includes(state.wallpaperStatus),
+-  onError:text=>showNotice(text==="一次最多导入 32 个壁纸文件"
+-    ? t("一次最多导入 32 个壁纸文件","You can import up to 32 wallpaper files at a time.") : text),
++  onError:text=>showNotice(text==="一次最多导入 128 个壁纸文件"
++    ? t("一次最多导入 128 个壁纸文件","You can import up to 128 wallpaper files at a time.") : text),
+   onFiles:files=>{
+     if (bridge.dropFiles(files)) {
+       notices.dismiss();
+diff --git a/native-rebuild/ui/tests/localization.test.js b/native-rebuild/ui/tests/localization.test.js
+index 6f3dab0d..77df048a 100644
+--- a/native-rebuild/ui/tests/localization.test.js
++++ b/native-rebuild/ui/tests/localization.test.js
+@@ -442,7 +442,7 @@ test("wallpaper error mappings preserve every Chinese message and resolve Englis
+     [["WALLPAPER_IMPORT_MISSING"], "文件已丢失，请重新选择文件", "File missing. Select the file again."],
+     [["WALLPAPER_NOT_PLAYING"], "所选显示器尚未播放壁纸", "No wallpaper is playing on the selected display."],
+     [["WALLPAPER_IMPORT_FORMAT", "unsupported"], "不支持此壁纸格式", "This wallpaper format is not supported."],
+-    [["WALLPAPER_IMPORT_LIMIT"], "一次最多导入 32 个壁纸文件", "You can import up to 32 wallpaper files at a time."],
++    [["WALLPAPER_IMPORT_LIMIT"], "一次最多导入 128 个壁纸文件", "You can import up to 128 wallpaper files at a time."],
+     [["WALLPAPER_CANCELLED"], "操作已取消", "Operation cancelled."],
+     [["WALLPAPER_MEDIA_SERVER"], "壁纸预览暂时不可用，请重试", "Wallpaper preview is temporarily unavailable. Please try again."],
+     [["WALLPAPER_MEDIA_CAPABILITY"], "壁纸媒体暂时不可用，请重新应用", "Wallpaper media is temporarily unavailable. Apply it again."],
+@@ -901,7 +901,7 @@ test("real app fixed feedback and unavailable module titles switch languages wit
+       find('[data-view="wallpaperLocal"]').click();
+       for (const [length, chinese, translated] of [
+         [1, "无法接收拖入的文件，请使用添加壁纸或更新 WebView2 Runtime", "Could not receive dropped files. Use Add wallpaper or update WebView2 Runtime."],
+-        [33, "一次最多导入 32 个壁纸文件", "You can import up to 32 wallpaper files at a time."],
++        [129, "一次最多导入 128 个壁纸文件", "You can import up to 128 wallpaper files at a time."],
+       ]) {
+         const drop = new Event("drop", { bubbles: true, cancelable: true }), count = commands.length;
+         Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"], files: Array.from({ length }, () => ({})) } });
+diff --git a/native-rebuild/ui/tests/wallpaper-drop.test.js b/native-rebuild/ui/tests/wallpaper-drop.test.js
+index d45df1e5..25ba5406 100644
+--- a/native-rebuild/ui/tests/wallpaper-drop.test.js
++++ b/native-rebuild/ui/tests/wallpaper-drop.test.js
+@@ -49,9 +49,9 @@ test("drop accepts multiple files only in the local zone and blocks default file
+   handlers.get("drop")(event());
+   assert.equal(received.length,1);
+   enabled=true;
+-  handlers.get("drop")(event(true,Array.from({length:33},()=>files[0])));
++  handlers.get("drop")(event(true,Array.from({length:129},()=>files[0])));
+   assert.equal(received.length,1);
+-  assert.match(errors.at(-1),/32/);
++  assert.match(errors.at(-1),/128/);
+   unmount();
+   assert.equal(handlers.size,0);
+ });
+diff --git a/native-rebuild/ui/wallpaper-drop.js b/native-rebuild/ui/wallpaper-drop.js
+index 75dadc33..3053817e 100644
+--- a/native-rebuild/ui/wallpaper-drop.js
++++ b/native-rebuild/ui/wallpaper-drop.js
+@@ -35,7 +35,7 @@ export function mountWallpaperDrop(root,{isEnabled,onFiles,onError}) {
+       if (!zoneFor(event)) return;
+       const files=Array.from(event.dataTransfer.files);
+       if (!files.length) return;
+-      if (files.length>32) {onError("一次最多导入 32 个壁纸文件");return;}
++      if (files.length>128) {onError("一次最多导入 128 个壁纸文件");return;}
+       onFiles(files);
+     },
+     dragend() {highlight(null);},
+diff --git a/native-rebuild/ui/wallpapers.js b/native-rebuild/ui/wallpapers.js
+index 3826a21c..d4b0e84e 100644
+--- a/native-rebuild/ui/wallpapers.js
++++ b/native-rebuild/ui/wallpapers.js
+@@ -297,7 +297,7 @@ export function wallpaperError(error) {
+     "WALLPAPER_IMPORT_MISSING":t("文件已丢失，请重新选择文件","File missing. Select the file again."),
+     "WALLPAPER_NOT_PLAYING":t("所选显示器尚未播放壁纸","No wallpaper is playing on the selected display."),
+     "WALLPAPER_IMPORT_FORMAT":t("不支持此壁纸格式","This wallpaper format is not supported."),
+-    "WALLPAPER_IMPORT_LIMIT":t("一次最多导入 32 个壁纸文件","You can import up to 32 wallpaper files at a time."),
++    "WALLPAPER_IMPORT_LIMIT":t("一次最多导入 128 个壁纸文件","You can import up to 128 wallpaper files at a time."),
+     "WALLPAPER_CANCELLED":t("操作已取消","Operation cancelled."),
+     "WALLPAPER_MEDIA_SERVER":t("壁纸预览暂时不可用，请重试","Wallpaper preview is temporarily unavailable. Please try again."),
+     "WALLPAPER_MEDIA_CAPABILITY":t("壁纸媒体暂时不可用，请重新应用","Wallpaper media is temporarily unavailable. Apply it again."),

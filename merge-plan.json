@@ -1,0 +1,195 @@
+{
+  "base": "340e278",
+  "recommended": [
+    23,
+    87,
+    59,
+    56,
+    55,
+    33,
+    32,
+    22,
+    7
+  ],
+  "optional": [
+    70
+  ],
+  "skip": [
+    84
+  ],
+  "shared_files": {
+    "native-rebuild/apps/shell/dynamic_island_session.cpp": [
+      22,
+      87
+    ],
+    "native-rebuild/platform/windows/dock/launchpad_window.cpp": [
+      22,
+      55
+    ],
+    "native-rebuild/platform/windows/material/material_engine.cpp": [
+      22,
+      84,
+      87
+    ],
+    "native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1": [
+      22,
+      23
+    ],
+    "native-rebuild/tests/scripts/package-original-pages.ps1": [
+      22,
+      70
+    ],
+    "native-rebuild/CMakeLists.txt": [
+      23,
+      70
+    ],
+    "native-rebuild/tests/unit/organizer_icon_host_test.cpp": [
+      7,
+      70
+    ],
+    "native-rebuild/platform/windows/dynamic_island/island_window.cpp": [
+      84,
+      87
+    ],
+    "native-rebuild/platform/windows/lume_window_ids.h": [
+      84,
+      87
+    ],
+    "native-rebuild/tests/unit/dynamic_island_test.cpp": [
+      84,
+      87
+    ]
+  },
+  "risky_pairs": {
+    "22-87": [
+      "native-rebuild/apps/shell/dynamic_island_session.cpp",
+      "native-rebuild/platform/windows/material/material_engine.cpp"
+    ],
+    "22-55": [
+      "native-rebuild/platform/windows/dock/launchpad_window.cpp"
+    ],
+    "22-84": [
+      "native-rebuild/platform/windows/material/material_engine.cpp"
+    ],
+    "22-70": [
+      "native-rebuild/tests/scripts/package-original-pages.ps1"
+    ],
+    "23-70": [
+      "native-rebuild/CMakeLists.txt"
+    ],
+    "7-70": [
+      "native-rebuild/tests/unit/organizer_icon_host_test.cpp"
+    ]
+  },
+  "pr_files": {
+    "22": [
+      "docs/fixes/2026-12-04-perf-glass.md",
+      "native-rebuild/apps/shell/dynamic_island_session.cpp",
+      "native-rebuild/apps/shell/wallpaper_session.cpp",
+      "native-rebuild/platform/windows/dock/launchpad_window.cpp",
+      "native-rebuild/platform/windows/material/material_engine.cpp",
+      "native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1",
+      "native-rebuild/platform/windows/widget_ui/native_widget_window.cpp",
+      "native-rebuild/tests/scripts/package-original-pages.ps1",
+      "native-rebuild/tests/unit/wallpaper_session_test.cpp",
+      "native-rebuild/tools/build-folia-runtime.ps1",
+      "native-rebuild/ui/app.js",
+      "native-rebuild/ui/tests/localization.test.js",
+      "native-rebuild/ui/tests/wallpaper-drop.test.js",
+      "native-rebuild/ui/wallpaper-drop.js",
+      "native-rebuild/ui/wallpapers.js"
+    ],
+    "23": [
+      "native-rebuild/CMakeLists.txt",
+      "native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1"
+    ],
+    "32": [
+      "native-rebuild/platform/windows/material/glass-scene.h",
+      "native-rebuild/platform/windows/material/widget_material_runtime.cpp"
+    ],
+    "33": [
+      "native-rebuild/platform/windows/material/capture_access.h",
+      "native-rebuild/platform/windows/material/capture_compatibility.h",
+      "native-rebuild/tests/unit/material_capture_compatibility_test.cpp"
+    ],
+    "55": [
+      "native-rebuild/platform/windows/dock/launchpad_window.cpp"
+    ],
+    "56": [
+      "native-rebuild/core/dock/dock_model.cpp",
+      "native-rebuild/tests/unit/dock_model_test.cpp"
+    ],
+    "59": [
+      "native-rebuild/platform/windows/ui_integrity.cpp",
+      "native-rebuild/platform/windows/ui_integrity.h",
+      "native-rebuild/platform/windows/webview_page_window.cpp",
+      "native-rebuild/tests/unit/ui_integrity_test.cpp"
+    ],
+    "7": [
+      "native-rebuild/platform/windows/organizer/shell_open.h",
+      "native-rebuild/tests/unit/organizer_icon_host_test.cpp"
+    ],
+    "70": [
+      "BUILDING.md",
+      "native-rebuild/CMakeLists.txt",
+      "native-rebuild/apps/music-host/main.cpp",
+      "native-rebuild/apps/shell/desktop_application.cpp",
+      "native-rebuild/apps/shell/diagnostic_report.cpp",
+      "native-rebuild/apps/shell/music_session.cpp",
+      "native-rebuild/apps/shell/music_session.h",
+      "native-rebuild/apps/shell/self_check.cpp",
+      "native-rebuild/cmake/LayerApps.cmake",
+      "native-rebuild/cmake/LayerPlatform.cmake",
+      "native-rebuild/cmake/LayerSessions.cmake",
+      "native-rebuild/packaging/LumeSetup.iss",
+      "native-rebuild/platform/windows/music_host_client.cpp",
+      "native-rebuild/platform/windows/music_host_client.h",
+      "native-rebuild/platform/windows/music_score_source.cpp",
+      "native-rebuild/platform/windows/music_score_source.h",
+      "native-rebuild/platform/windows/organizer/organizer_icon_client.cpp",
+      "native-rebuild/platform/windows/organizer/organizer_icon_client.h",
+      "native-rebuild/platform/windows/organizer/organizer_icon_host.cpp",
+      "native-rebuild/tests/scripts/package-original-pages.ps1",
+      "native-rebuild/tests/scripts/test-music-host-bounds.ps1",
+      "native-rebuild/tests/unit/CMakeLists.txt",
+      "native-rebuild/tests/unit/dock_tests.cmake",
+      "native-rebuild/tests/unit/dynamic_island_tests.cmake",
+      "native-rebuild/tests/unit/music_host_client_test.cpp",
+      "native-rebuild/tests/unit/music_resource_probe.cpp",
+      "native-rebuild/tests/unit/music_session_test.cpp",
+      "native-rebuild/tests/unit/organizer_icon_host_test.cpp",
+      "native-rebuild/tests/unit/smoke_test.cpp",
+      "native-rebuild/tools/open-source/BUILDING.md",
+      "native-rebuild/tools/signing/Signing-Common.ps1"
+    ],
+    "84": [
+      "native-rebuild/platform/windows/dynamic_island/island_window.cpp",
+      "native-rebuild/platform/windows/lume_window_ids.h",
+      "native-rebuild/platform/windows/material/material_engine.cpp",
+      "native-rebuild/tests/unit/dynamic_island_test.cpp"
+    ],
+    "87": [
+      "native-rebuild/apps/shell/dynamic_island_session.cpp",
+      "native-rebuild/apps/shell/taskbar_session.cpp",
+      "native-rebuild/cmake/Dock.cmake",
+      "native-rebuild/platform/windows/control_center/control_center_window.cpp",
+      "native-rebuild/platform/windows/control_center/system_controls.cpp",
+      "native-rebuild/platform/windows/control_center/system_controls.h",
+      "native-rebuild/platform/windows/control_center/tray_icon_proxy.cpp",
+      "native-rebuild/platform/windows/control_center/tray_icon_proxy.h",
+      "native-rebuild/platform/windows/control_center/tray_overflow_window.cpp",
+      "native-rebuild/platform/windows/control_center/tray_overflow_window.h",
+      "native-rebuild/platform/windows/dynamic_island/island_window.cpp",
+      "native-rebuild/platform/windows/dynamic_island/island_window.h",
+      "native-rebuild/platform/windows/lume_window_ids.h",
+      "native-rebuild/platform/windows/material/material_engine.cpp",
+      "native-rebuild/platform/windows/taskbar/taskbar_core_process.cpp",
+      "native-rebuild/platform/windows/taskbar/taskbar_desktop_recovery.cpp",
+      "native-rebuild/platform/windows/taskbar/taskbar_port.cpp",
+      "native-rebuild/platform/windows/taskbar/taskbar_watch.cpp",
+      "native-rebuild/platform/windows/widget_ui/LumeWidgetMenu.cpp",
+      "native-rebuild/platform/windows/widget_ui/LumeWidgetMenu.h",
+      "native-rebuild/tests/unit/dynamic_island_test.cpp"
+    ]
+  }
+}

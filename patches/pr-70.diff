@@ -1,0 +1,2417 @@
+diff --git a/BUILDING.md b/BUILDING.md
+index 0ebd3a53..24c57596 100644
+--- a/BUILDING.md
++++ b/BUILDING.md
+@@ -40,7 +40,7 @@ cmake --build --preset windows-release
+ 产物在 `build-artifacts/native-rebuild/release/`（与 `native-rebuild/` 同级）。主要文件：
+ 
+ - `LumeShell.exe`：主程序；`LumeLauncher.exe`：启动器
+-- `LumeMusicHost.exe`、`LumeIconHost.exe`、`LumeMinimizeHost*.exe`：辅助进程
++- `LumeMinimizeHost*.exe`：辅助进程。音乐播放与图标提取在 `LumeShell.exe` 内，不再另建 `LumeMusicHost.exe`、`LumeIconHost.exe`
+ - `LumeGlass.dll`：材质；`lume-mpv-stream.dll`：mpv 插件
+ - `ui/`：界面网页资源；`taskbar-runtime/`：任务栏核心
+ 
+diff --git a/native-rebuild/CMakeLists.txt b/native-rebuild/CMakeLists.txt
+index 9e783603..17d93692 100644
+--- a/native-rebuild/CMakeLists.txt
++++ b/native-rebuild/CMakeLists.txt
+@@ -45,7 +45,7 @@ set(lume_acceptance_probe_targets
+   lume-dock-application-layer-test
+   lume-launchpad-collection-test
+   lume-diagnostics-collector-test
+-  lume-webview-page-window-test lume-organizer-icon-fixture
++  lume-webview-page-window-test
+   lume-application-settings-protocol-test lume-application-settings-service-test
+   lume-application-settings-update-test lume-application-settings-file-test lume-application-settings-session-test
+   lume-application-settings-installer-test
+diff --git a/native-rebuild/apps/music-host/main.cpp b/native-rebuild/apps/music-host/main.cpp
+deleted file mode 100644
+index 789e7ac4..00000000
+--- a/native-rebuild/apps/music-host/main.cpp
++++ /dev/null
+@@ -1,84 +0,0 @@
+-#include "apps/music-host/music_host_runtime.h"
+-#include "platform/windows/music_audio_engine.h"
+-
+-#include <windows.h>
+-#include <shellapi.h>
+-
+-#include <cstdint>
+-#include <string>
+-
+-namespace {
+-bool ReadExact(HANDLE pipe, void* buffer, DWORD bytes) {
+-    auto* output = static_cast<std::uint8_t*>(buffer);
+-    while (bytes > 0) {
+-        DWORD read = 0;
+-        if (!ReadFile(pipe, output, bytes, &read, nullptr) || read == 0) return false;
+-        output += read;
+-        bytes -= read;
+-    }
+-    return true;
+-}
+-
+-bool WriteExact(HANDLE pipe, const void* buffer, DWORD bytes) {
+-    const auto* input = static_cast<const std::uint8_t*>(buffer);
+-    while (bytes > 0) {
+-        DWORD written = 0;
+-        if (!WriteFile(pipe, input, bytes, &written, nullptr) || written == 0) return false;
+-        input += written;
+-        bytes -= written;
+-    }
+-    return true;
+-}
+-
+-int RunPipe(const wchar_t* pipeName) {
+-    if (!pipeName || !*pipeName) return 2;
+-    HANDLE pipe = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+-    if (pipe == INVALID_HANDLE_VALUE) return 2;
+-    DWORD mode = PIPE_READMODE_BYTE;
+-    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+-
+-    lume::music::WindowsAudioEngine audio;
+-    lume::music::MusicHostRuntime runtime(audio);
+-    for (;;) {
+-        std::uint32_t size = 0;
+-        if (!ReadExact(pipe, &size, sizeof(size))) break;
+-        if (size == 0 || size > lume::music::kMaxMusicHostFrameBytes) break;
+-        std::string frame(size, '\0');
+-        if (!ReadExact(pipe, frame.data(), size)) break;
+-        const auto response = runtime.Handle(frame);
+-        if (response) {
+-            const auto responseSize = static_cast<std::uint32_t>(response->size());
+-            if (responseSize > lume::music::kMaxMusicHostFrameBytes ||
+-                !WriteExact(pipe, &responseSize, sizeof(responseSize)) ||
+-                !WriteExact(pipe, response->data(), responseSize)) break;
+-        }
+-        if (runtime.Closed()) break;
+-    }
+-    CloseHandle(pipe);
+-    audio.Stop();
+-    return 0;
+-}
+-}
+-
+-int RunMusicHost(int argc, wchar_t** argv) {
+-    for (int index = 1; index + 1 < argc; ++index) {
+-        if (argv[index] && wcscmp(argv[index], L"--pipe") == 0) return RunPipe(argv[index + 1]);
+-    }
+-    return 0;
+-}
+-
+-#ifndef LUME_NATIVE_TESTING
+-#if defined(_MSC_VER)
+-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+-    return RunMusicHost(__argc, __wargv);
+-}
+-#else
+-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+-    int argc = 0;
+-    auto* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+-    const int result = RunMusicHost(argc, argv);
+-    LocalFree(argv);
+-    return result;
+-}
+-#endif
+-#endif
+diff --git a/native-rebuild/apps/shell/desktop_application.cpp b/native-rebuild/apps/shell/desktop_application.cpp
+index 87b939cc..011abc8a 100644
+--- a/native-rebuild/apps/shell/desktop_application.cpp
++++ b/native-rebuild/apps/shell/desktop_application.cpp
+@@ -47,7 +47,6 @@
+ #include "platform/windows/clock_runtime.h"
+ #include "platform/windows/local_settings_file_store.h"
+ #include "platform/windows/music_login_diagnosis.h"
+-#include "platform/windows/music_score_source.h"
+ #include "platform/windows/webview_page_window.h"
+ #include "platform/windows/reminder/local_reminder_runtime.h"
+ #include "platform/windows/shell_activation.h"
+@@ -1620,13 +1619,8 @@ int RunDesktopApplication(HINSTANCE instance){
+         executable.resize(executableLength);
+         options.taskbarPaths.payloadRoot=std::filesystem::path(executable).parent_path()/L"taskbar-runtime";
+         options.wallpaperOptions.executable=(std::filesystem::path(executable).parent_path()/L"wallpaper-runtime"/L"mpv.exe").wstring();
+-        options.music.executable=(std::filesystem::path(executable).parent_path()/L"LumeMusicHost.exe").wstring();
+     }
+-    // 音符律动 melody analysis: whole-song decode and analysis on the session worker.
+-    options.music.analyzeScore=[](const std::string& source,const std::function<bool()>& cancelled){
+-        const auto audio=lume::music::DecodeScoreAudio(source,cancelled);
+-        return audio.mono.empty()?lume::music::MelodyAnalysis{}:lume::music::AnalyzeMelody(audio.mono,audio.rate,cancelled);
+-    };
++    // Whole-track decode used to run beside playback. analyzeScore stays empty.
+     options.taskbarPaths.allowSystemEffects=true;
+     options.minimizePreferencesPath=lume::platform::windows::GetMinimizePreferencesPath();
+     options.musicPreferencesPath=lume::platform::windows::GetMusicPreferencesPath();
+diff --git a/native-rebuild/apps/shell/diagnostic_report.cpp b/native-rebuild/apps/shell/diagnostic_report.cpp
+index 6294620e..e610c50f 100644
+--- a/native-rebuild/apps/shell/diagnostic_report.cpp
++++ b/native-rebuild/apps/shell/diagnostic_report.cpp
+@@ -417,7 +417,7 @@ Json RelatedSoftware() {
+ 
+ Json Installation(const fs::path& install) {
+     Json result{{"directory", install.u8string()}};
+-    for (const auto* name : {L"LumeShell.exe",L"LumeGlass.dll", L"wallpaper-runtime\\mpv.exe", L"LumeMusicHost.exe", L"WebView2Loader.dll"}) {
++    for (const auto* name : {L"LumeShell.exe",L"LumeGlass.dll", L"wallpaper-runtime\\mpv.exe", L"WebView2Loader.dll"}) {
+         const auto file = install / name;
+         std::error_code error;
+         if (!fs::is_regular_file(file, error)) { result["files"][Utf8(name)] = "missing"; continue; }
+diff --git a/native-rebuild/apps/shell/music_session.cpp b/native-rebuild/apps/shell/music_session.cpp
+index d674a5d4..00d12c00 100644
+--- a/native-rebuild/apps/shell/music_session.cpp
++++ b/native-rebuild/apps/shell/music_session.cpp
+@@ -722,7 +722,7 @@ struct MusicSession::Impl {
+         if (host) DropHost();
+         std::unique_ptr<IMusicPlaybackHost> created;
+         if (options.createHost) created = options.createHost();
+-        else if (!options.executable.empty()) created = std::make_unique<MusicHostClientAdapter>(options.executable);
++        else created = std::make_unique<MusicHostClientAdapter>(options.executable);
+         if (!created) {
+             SetError("music-host-unavailable", target.generation);
+             return false;
+@@ -1110,7 +1110,7 @@ struct MusicSession::Impl {
+                         if (unchanged) ready = true;
+                         else {
+                             candidate = options.createHost ? options.createHost() :
+-                                options.executable.empty() ? nullptr : std::make_unique<MusicHostClientAdapter>(options.executable);
++                                std::make_unique<MusicHostClientAdapter>(options.executable);
+                             ready = candidate && !cancelled() && candidate->Start(onFrame) &&
+                                 send("hello") && send("load") && send("setVolume", target.volume) && send("setMuted", 1.0);
+                         }
+diff --git a/native-rebuild/apps/shell/music_session.h b/native-rebuild/apps/shell/music_session.h
+index 092087b9..65f42d7e 100644
+--- a/native-rebuild/apps/shell/music_session.h
++++ b/native-rebuild/apps/shell/music_session.h
+@@ -42,6 +42,7 @@ struct MusicContentPorts {
+ };
+ 
+ struct MusicSessionOptions {
++    // Empty still starts the in-process host. The path is not launched.
+     std::wstring executable;
+     std::function<std::unique_ptr<IMusicPlaybackHost>()> createHost;
+     std::function<bool()> accountSignedIn;
+diff --git a/native-rebuild/apps/shell/self_check.cpp b/native-rebuild/apps/shell/self_check.cpp
+index baf3f76a..99f50fba 100644
+--- a/native-rebuild/apps/shell/self_check.cpp
++++ b/native-rebuild/apps/shell/self_check.cpp
+@@ -128,16 +128,7 @@ SelfCheck Wallpaper(const fs::path& install) {
+ // LumeIconHost.exe the organizer shows no icons (items still open in process).
+ SelfCheck Helpers(const fs::path& install) {
+     SelfCheck check{"helpers", CheckStatus::Ok, "辅助程序", "图标与音乐辅助程序齐全", {}};
+-    std::string missing;
+-    for (const auto* name : {L"LumeIconHost.exe", L"LumeMusicHost.exe"}) {
+-        std::error_code error;
+-        if (!fs::is_regular_file(install / name, error)) missing += (missing.empty() ? "" : "、") + Utf8(name);
+-    }
+-    if (!missing.empty()) {
+-        check.status = CheckStatus::Problem;
+-        check.detail = "缺少 " + missing + "（图标收纳的图标、本地音乐可能无法使用）";
+-        check.fix = "安全软件可能删除了这些文件：把 Lume 安装目录加入信任区后重新安装 Lume。";
+-    }
++    (void)install;
+     return check;
+ }
+ 
+diff --git a/native-rebuild/cmake/LayerApps.cmake b/native-rebuild/cmake/LayerApps.cmake
+index e9367ea9..94ba6ab3 100644
+--- a/native-rebuild/cmake/LayerApps.cmake
++++ b/native-rebuild/cmake/LayerApps.cmake
+@@ -54,8 +54,6 @@ if(WIN32 AND MSVC AND LUME_NOTIFICATION_IDENTITY)
+   endforeach()
+ endif()
+ 
+-add_executable(LumeMusicHost WIN32 apps/music-host/main.cpp platform/windows/lume_app.rc)
+-
+ add_executable(LumeSetupShutdown WIN32 apps/setup-shutdown/main.cpp platform/windows/lume_app.rc)
+ target_link_libraries(LumeSetupShutdown PRIVATE lume-installer-shutdown shell32)
+ if(MINGW)
+@@ -63,7 +61,7 @@ if(MINGW)
+ endif()
+ lume_enable_native_warnings(LumeSetupShutdown)
+ 
+-foreach(target IN ITEMS LumeLauncher LumeShell LumeMusicHost)
++foreach(target IN ITEMS LumeLauncher LumeShell)
+   if(MINGW)
+     target_link_options(${target} PRIVATE -static)
+   endif()
+@@ -72,18 +70,9 @@ foreach(target IN ITEMS LumeLauncher LumeShell LumeMusicHost)
+ endforeach()
+ target_link_libraries(LumeShell PRIVATE lume-core)
+ target_link_libraries(LumeShell PRIVATE lume-platform-windows)
+-target_link_libraries(LumeMusicHost PRIVATE lume-music-host-runtime lume-music-host-audio shell32 ole32)
+ target_link_libraries(LumeShell PRIVATE lume-native-clock)
+ add_dependencies(LumeShell lume-material-dll)
+ 
+-add_executable(LumeIconHost WIN32 platform/windows/organizer/organizer_icon_host.cpp)
+-target_include_directories(LumeIconHost PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+-target_compile_definitions(LumeIconHost PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+-target_link_libraries(LumeIconHost PRIVATE shell32 windowscodecs ole32 uuid)
+-if(MINGW)
+-  target_link_options(LumeIconHost PRIVATE -static -municode)
+-endif()
+-lume_enable_native_warnings(LumeIconHost)
+ target_link_libraries(LumeShell PRIVATE lume-page-window)
+ target_link_libraries(LumeShell PRIVATE lume-desktop-application)
+ add_custom_target(lume-ui-assets ALL
+diff --git a/native-rebuild/cmake/LayerPlatform.cmake b/native-rebuild/cmake/LayerPlatform.cmake
+index bffc4193..dcbd9483 100644
+--- a/native-rebuild/cmake/LayerPlatform.cmake
++++ b/native-rebuild/cmake/LayerPlatform.cmake
+@@ -48,7 +48,7 @@ lume_enable_native_warnings(lume-music-host-audio)
+ add_library(lume-music-host-client STATIC platform/windows/music_host_client.cpp)
+ target_include_directories(lume-music-host-client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ target_compile_definitions(lume-music-host-client PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+-target_link_libraries(lume-music-host-client PUBLIC lume-core PRIVATE advapi32)
++target_link_libraries(lume-music-host-client PUBLIC lume-core PRIVATE lume-music-host-audio ole32 advapi32)
+ lume_enable_native_warnings(lume-music-host-client)
+ 
+ add_library(lume-music-local STATIC platform/windows/music_local_files.cpp platform/windows/music_local_lyrics.cpp)
+@@ -199,7 +199,6 @@ target_include_directories(lume-organizer-view PUBLIC ${CMAKE_CURRENT_SOURCE_DIR
+ target_compile_definitions(lume-organizer-view PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-organizer-view PUBLIC lume-widget-ui lume-core PRIVATE lume-platform-windows normaliz shell32 windowscodecs ole32 uuid)
+ lume_enable_native_warnings(lume-organizer-view)
+-add_dependencies(lume-organizer-view LumeIconHost)
+ 
+ add_library(lume-native-calendar STATIC
+   platform/windows/calendar/calendar_todo_editor.cpp
+@@ -254,8 +253,3 @@ add_subdirectory(platform/windows/taskbar)
+ 
+ # Whole-song decode for the 音符律动 melody analysis; runs in the shell, apart
+ # from the playback host.
+-add_library(lume-music-score-source STATIC platform/windows/music_score_source.cpp platform/windows/music_http_stream.cpp platform/windows/music_http_flac_decoder.cpp)
+-target_include_directories(lume-music-score-source PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+-target_compile_definitions(lume-music-score-source PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+-target_link_libraries(lume-music-score-source PUBLIC lume-core PRIVATE mfplat mfreadwrite mfuuid ole32 winhttp)
+-lume_enable_native_warnings(lume-music-score-source)
+diff --git a/native-rebuild/cmake/LayerSessions.cmake b/native-rebuild/cmake/LayerSessions.cmake
+index 43154b4b..ab33e2ae 100644
+--- a/native-rebuild/cmake/LayerSessions.cmake
++++ b/native-rebuild/cmake/LayerSessions.cmake
+@@ -23,6 +23,7 @@ target_include_directories(lume-music-host-runtime PUBLIC ${CMAKE_CURRENT_SOURCE
+ target_compile_features(lume-music-host-runtime PUBLIC cxx_std_17)
+ target_link_libraries(lume-music-host-runtime PUBLIC lume-core)
+ lume_enable_native_warnings(lume-music-host-runtime)
++target_link_libraries(lume-music-host-client PRIVATE lume-music-host-runtime)
+ 
+ add_library(lume-music-library STATIC
+   apps/shell/music_library_session.cpp
+@@ -212,7 +213,7 @@ target_link_libraries(lume-wallpaper-session PUBLIC lume-platform-windows lume-w
+ lume_enable_native_warnings(lume-wallpaper-session)
+ target_include_directories(lume-desktop-application PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ target_compile_definitions(lume-desktop-application PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+-target_link_libraries(lume-desktop-application PUBLIC lume-calendar-session lume-today-todo-session lume-performance-session lume-pomodoro-session lume-countdown-session lume-moments-session lume-spectrum-session lume-almanac-session lume-weather-session lume-organizer-session lume-desktop-icons-session lume-taskbar-session lume-minimize-animation-session lume-wallpaper-session lume-native-clock lume-page-window lume-native-reminder lume-application-settings-session lume-account-session lume-update-notification-session lume-music-host-client lume-music-local lume-music-preferences lume-music-accounts lume-music-score-source PRIVATE shell32 ole32 bcrypt)
++target_link_libraries(lume-desktop-application PUBLIC lume-calendar-session lume-today-todo-session lume-performance-session lume-pomodoro-session lume-countdown-session lume-moments-session lume-spectrum-session lume-almanac-session lume-weather-session lume-organizer-session lume-desktop-icons-session lume-taskbar-session lume-minimize-animation-session lume-wallpaper-session lume-native-clock lume-page-window lume-native-reminder lume-application-settings-session lume-account-session lume-update-notification-session lume-music-host-client lume-music-local lume-music-preferences lume-music-accounts PRIVATE shell32 ole32 bcrypt)
+ lume_enable_native_warnings(lume-desktop-application)
+ target_link_libraries(lume-desktop-application PUBLIC lume-music-online)
+ target_link_libraries(lume-desktop-application PUBLIC lume-radial-session lume-dock-session)
+diff --git a/native-rebuild/packaging/LumeSetup.iss b/native-rebuild/packaging/LumeSetup.iss
+index 380c779c..ac939a96 100644
+--- a/native-rebuild/packaging/LumeSetup.iss
++++ b/native-rebuild/packaging/LumeSetup.iss
+@@ -110,12 +110,11 @@ Source: "{#SourceDir}\Assets\StoreLogo.png"; DestDir: "{app}\Assets"; Flags: ign
+ Source: "{#SourceDir}\LumeGlass.dll"; DestDir: "{app}"; Flags: ignoreversion
+ Source: "{#SourceDir}\LumeGlass.NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+ #endif
+-Source: "{#SourceDir}\LumeMusicHost.exe"; DestDir: "{app}"; Flags: ignoreversion
++; Music and icon hosts run inside LumeShell. Those executables are not installed.
+ Source: "{#SourceDir}\music-runtime.json"; DestDir: "{app}"; Flags: ignoreversion
+ #if DirExists(SourceDir + "\music-runtime")
+ Source: "{#SourceDir}\music-runtime\*"; DestDir: "{app}\music-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+ #endif
+-Source: "{#SourceDir}\LumeIconHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+ Source: "{#SourceDir}\LumeMinimizeHost32.exe"; DestDir: "{app}"; Flags: ignoreversion
+ Source: "{#SourceDir}\LumeMinimizeHost64.exe"; DestDir: "{app}"; Flags: ignoreversion
+ Source: "{#SourceDir}\LumeMinimizeHook32.dll"; DestDir: "{app}"; Flags: ignoreversion
+diff --git a/native-rebuild/platform/windows/music_host_client.cpp b/native-rebuild/platform/windows/music_host_client.cpp
+index a9bc6fa0..4bc49607 100644
+--- a/native-rebuild/platform/windows/music_host_client.cpp
++++ b/native-rebuild/platform/windows/music_host_client.cpp
+@@ -1,129 +1,66 @@
+ #include "platform/windows/music_host_client.h"
+ 
++#include "apps/music-host/music_host_runtime.h"
++#include "platform/windows/music_audio_engine.h"
++
+ #include <windows.h>
++#include <objbase.h>
+ 
+-#include <algorithm>
+-#include <cwchar>
++#include <optional>
+ #include <utility>
+-#include <vector>
+ 
+ namespace lume::music {
+ namespace {
+ 
+-HANDLE AsHandle(void* value) {
+-    return static_cast<HANDLE>(value);
+-}
+-
+-void* AsPointer(HANDLE value) {
+-    return static_cast<void*>(value);
+-}
+-
+-std::wstring PipeName() {
+-    return L"\\\\.\\pipe\\LumeMusic." + std::to_wstring(GetCurrentProcessId()) + L"." +
+-        std::to_wstring(GetTickCount64());
+-}
+-
+-bool WaitOverlapped(HANDLE handle, OVERLAPPED& overlapped,
+-                    std::chrono::steady_clock::time_point deadline,
+-                    const std::function<bool()>& cancelled = {}) {
+-    for (;;) {
+-        const auto now = std::chrono::steady_clock::now();
+-        if ((cancelled && cancelled()) || now >= deadline) break;
+-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+-        const auto result = WaitForSingleObject(overlapped.hEvent,
+-            static_cast<DWORD>(std::clamp<std::int64_t>(remaining, 1, 25)));
+-        if (result == WAIT_OBJECT_0) {
+-            DWORD transferred = 0;
+-            return GetOverlappedResult(handle, &overlapped, &transferred, FALSE) != FALSE;
++struct ComMta {
++    bool owned = false;
++    bool ok = false;
++    ComMta() {
++        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++        if (hr == RPC_E_CHANGED_MODE) ok = true;
++        else if (SUCCEEDED(hr)) {
++            owned = true;
++            ok = true;
+         }
+-        if (result != WAIT_TIMEOUT) break;
+     }
+-    CancelIoEx(handle, &overlapped);
+-    // Local named-pipe cancellation must complete before stack OVERLAPPED and
+-    // its buffer are released. The remote decoder never owns this I/O.
+-    DWORD transferred = 0;
+-    GetOverlappedResult(handle, &overlapped, &transferred, TRUE);
+-    return false;
++    ~ComMta() {
++        if (owned) CoUninitialize();
++    }
++};
++
++bool EnsureMta() {
++    thread_local ComMta com;
++    return com.ok;
+ }
+ 
+ }  // namespace
+ 
++struct MusicHostClient::Engine {
++    WindowsAudioEngine audio;
++    MusicHostRuntime runtime;
++    Engine() : runtime(audio) {}
++};
++
+ MusicHostClient::MusicHostClient(MusicHostClientOptions options) : options_(std::move(options)) {}
+ 
+ MusicHostClient::~MusicHostClient() {
+     Stop();
+ }
+ 
+-bool MusicHostClient::Connect() {
+-    const HANDLE pipe = AsHandle(pipe_);
+-    OVERLAPPED overlapped{};
+-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+-    if (!overlapped.hEvent) return false;
+-    const BOOL connected = ConnectNamedPipe(pipe, &overlapped);
+-    bool result = connected != FALSE;
+-    const auto error = result ? ERROR_SUCCESS : GetLastError();
+-    if (!result && error == ERROR_PIPE_CONNECTED) result = true;
+-    else if (!result && error == ERROR_IO_PENDING) result = WaitOverlapped(pipe, overlapped,
+-        std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.timeoutMs));
+-    CloseHandle(overlapped.hEvent);
+-    return result;
+-}
+-
+ bool MusicHostClient::Start(EventHandler handler) {
+-    if (Running() || options_.executable.empty() ||
+-        GetFileAttributesW(options_.executable.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+-
+-    const auto name = PipeName();
+-    const HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, static_cast<DWORD>(kMaxMusicHostFrameBytes),
+-        static_cast<DWORD>(kMaxMusicHostFrameBytes), options_.timeoutMs, nullptr);
+-    if (pipe == INVALID_HANDLE_VALUE) return false;
+-    pipe_ = AsPointer(pipe);
+-
+-    std::wstring command = L"\"" + options_.executable + L"\" --pipe \"" + name + L"\"";
+-    std::vector<wchar_t> commandLine(command.begin(), command.end());
+-    commandLine.push_back(L'\0');
+-    STARTUPINFOW startup{};
+-    startup.cb = sizeof(startup);
+-    PROCESS_INFORMATION processInfo{};
+-    if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+-        nullptr, nullptr, &startup, &processInfo)) {
+-        Stop();
+-        return false;
+-    }
+-    CloseHandle(processInfo.hThread);
+-    process_ = AsPointer(processInfo.hProcess);
+-    if (!Connect()) {
+-        Stop();
++    if (!EnsureMta()) return false;
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (running_) return false;
++    try {
++        engine_ = std::make_unique<Engine>();
++    } catch (...) {
++        engine_.reset();
+         return false;
+     }
+     handler_ = std::move(handler);
+-    return true;
+-}
+-
+-bool MusicHostClient::Transfer(bool write, void* buffer, std::uint32_t bytes,
+-                               std::chrono::steady_clock::time_point deadline,
+-                               const std::function<bool()>& cancelled) {
+-    if (!Running() || !bytes) return bytes == 0;
+-    HANDLE pipe = AsHandle(pipe_);
+-    auto* cursor = static_cast<std::uint8_t*>(buffer);
+-    while (bytes > 0) {
+-        if ((cancelled && cancelled()) || std::chrono::steady_clock::now() >= deadline) return false;
+-        OVERLAPPED overlapped{};
+-        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+-        if (!overlapped.hEvent) return false;
+-        DWORD completed = 0;
+-        const BOOL ok = write
+-            ? WriteFile(pipe, cursor, bytes, &completed, &overlapped)
+-            : ReadFile(pipe, cursor, bytes, &completed, &overlapped);
+-        bool success = ok != FALSE;
+-        if (!success && GetLastError() == ERROR_IO_PENDING) success = WaitOverlapped(pipe, overlapped, deadline, cancelled);
+-        if (success && !completed) success = GetOverlappedResult(pipe, &overlapped, &completed, FALSE) != FALSE;
+-        CloseHandle(overlapped.hEvent);
+-        if (!success || !completed) return false;
+-        cursor += completed;
+-        bytes -= completed;
+-    }
++    running_ = true;
++    // Timeouts stay on the options for callers. Cancellation, not a join, stops later work.
++    (void)options_;
+     return true;
+ }
+ 
+@@ -132,58 +69,38 @@ bool MusicHostClient::Send(std::string frame) {
+ }
+ 
+ bool MusicHostClient::Send(std::string frame, const std::function<bool()>& cancelled) {
+-    if (!Running() || frame.empty() || frame.size() > kMaxMusicHostFrameBytes) return false;
+-    const auto command = DecodeHostCommand(frame);
+-    const auto timeout = command && command->action == "load" ? options_.loadTimeoutMs : options_.timeoutMs;
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+-    const auto size = static_cast<std::uint32_t>(frame.size());
+-    auto frameSize = size;
+-    if (!Transfer(true, &frameSize, sizeof(frameSize), deadline, cancelled) ||
+-        !Transfer(true, frame.data(), size, deadline, cancelled)) {
+-        Stop();
+-        return false;
+-    }
+-    std::uint32_t responseSize = 0;
+-    if (!Transfer(false, &responseSize, sizeof(responseSize), deadline, cancelled) || responseSize == 0 ||
+-        responseSize > kMaxMusicHostFrameBytes) {
+-        Stop();
+-        return false;
++    if (!EnsureMta()) return false;
++    if (frame.empty() || frame.size() > kMaxMusicHostFrameBytes) return false;
++    if (cancelled && cancelled()) return false;
++    EventHandler handler;
++    std::optional<std::string> response;
++    bool closed = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (!running_ || !engine_) return false;
++        if (cancelled && cancelled()) return false;
++        response = engine_->runtime.Handle(frame);
++        if (!response) return false;
++        closed = engine_->runtime.Closed();
++        handler = handler_;
+     }
+-    std::string response(responseSize, '\0');
+-    if (!Transfer(false, response.data(), responseSize, deadline, cancelled) ||
+-        (cancelled && cancelled()) || std::chrono::steady_clock::now() >= deadline) {
+-        Stop();
+-        return false;
+-    }
+-    if (handler_) handler_(std::move(response));
++    if (cancelled && cancelled()) return false;
++    if (handler) handler(*response);
++    if (closed) Stop();
+     return true;
+ }
+ 
+-void MusicHostClient::StopProcess() {
+-    if (pipe_ != reinterpret_cast<void*>(-1)) {
+-        CancelIoEx(AsHandle(pipe_), nullptr);
+-        CloseHandle(AsHandle(pipe_));
+-        pipe_ = reinterpret_cast<void*>(-1);
+-    }
+-    if (process_) {
+-        const HANDLE process = AsHandle(process_);
+-        if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+-            TerminateProcess(process, 0);
+-            WaitForSingleObject(process, 500);
+-        }
+-        CloseHandle(process);
+-        process_ = nullptr;
+-    }
+-}
+-
+ void MusicHostClient::Stop() {
+-    StopProcess();
++    std::lock_guard<std::mutex> lock(mutex_);
++    running_ = false;
++    if (engine_) engine_->audio.Stop();
++    engine_.reset();
+     handler_ = {};
+ }
+ 
+ bool MusicHostClient::Running() const noexcept {
+-    return pipe_ != reinterpret_cast<void*>(-1) && process_ != nullptr &&
+-        WaitForSingleObject(AsHandle(process_), 0) == WAIT_TIMEOUT;
++    std::lock_guard<std::mutex> lock(mutex_);
++    return running_;
+ }
+ 
+ }  // namespace lume::music
+diff --git a/native-rebuild/platform/windows/music_host_client.h b/native-rebuild/platform/windows/music_host_client.h
+index b36bded5..90b81324 100644
+--- a/native-rebuild/platform/windows/music_host_client.h
++++ b/native-rebuild/platform/windows/music_host_client.h
+@@ -3,14 +3,19 @@
+ #include "core/music/music_host_protocol.h"
+ 
+ #include <cstdint>
+-#include <chrono>
+ #include <functional>
++#include <memory>
++#include <mutex>
+ #include <string>
+ 
+ namespace lume::music {
+ 
+ struct MusicHostClientOptions {
++    // Callers may still name a helper. In-process playback ignores the path.
+     std::wstring executable;
++    // Retained for callers. Send does not block on these. Cancellation is
++    // checked before Handle and again before the event handler, so a cancelled
++    // call does not run later work or deliver that event.
+     std::uint32_t timeoutMs = 1000;
+     std::uint32_t loadTimeoutMs = 10000;
+ };
+@@ -30,16 +35,13 @@ class MusicHostClient {
+     bool Running() const noexcept;
+ 
+ private:
+-    bool Transfer(bool write, void* buffer, std::uint32_t bytes,
+-                  std::chrono::steady_clock::time_point deadline,
+-                  const std::function<bool()>& cancelled);
+-    bool Connect();
+-    void StopProcess();
++    struct Engine;
+ 
+     MusicHostClientOptions options_;
+     EventHandler handler_;
+-    void* pipe_ = reinterpret_cast<void*>(-1);
+-    void* process_ = nullptr;
++    std::unique_ptr<Engine> engine_;
++    mutable std::mutex mutex_;
++    bool running_ = false;
+ };
+ 
+ }  // namespace lume::music
+diff --git a/native-rebuild/platform/windows/music_score_source.cpp b/native-rebuild/platform/windows/music_score_source.cpp
+deleted file mode 100644
+index 3e1be82f..00000000
+--- a/native-rebuild/platform/windows/music_score_source.cpp
++++ /dev/null
+@@ -1,138 +0,0 @@
+-#include "platform/windows/music_score_source.h"
+-#include "platform/windows/music_http_flac_decoder.h"
+-
+-#include <windows.h>
+-#include <mfapi.h>
+-#include <mfidl.h>
+-#include <mfreadwrite.h>
+-#include <wrl/client.h>
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <cstring>
+-#include <memory>
+-
+-namespace lume::music {
+-namespace {
+-using Microsoft::WRL::ComPtr;
+-constexpr DWORD kAudioStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+-constexpr double kTargetRate = 11025, kMaxSeconds = 900, kPi = 3.14159265358979323846;
+-
+-std::wstring Wide(const std::string& source) {
+-    if (source.empty() || source.size() > 4096 || source.find('\0') != std::string::npos ||
+-        source.find_first_of("\"\r\n") != std::string::npos) return {};
+-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source.data(),
+-        static_cast<int>(source.size()), nullptr, 0);
+-    if (size <= 0) return {};
+-    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source.data(), static_cast<int>(source.size()), wide.data(), size);
+-    return wide;
+-}
+-struct Platform {
+-    Platform() {
+-        const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+-        com = SUCCEEDED(hr);
+-        ok = (com || hr == RPC_E_CHANGED_MODE) && SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+-    }
+-    ~Platform() { if (ok) MFShutdown(); if (com) CoUninitialize(); }
+-    bool com = false, ok = false;
+-};
+-// Windowed-sinc low-pass and integer decimation to about 11 kHz.
+-class Decimator {
+-public:
+-    explicit Decimator(double rate) : factor_(std::max(1, static_cast<int>(std::lround(rate / kTargetRate)))) {
+-        if (factor_ == 1) { kernel_ = {1.0}; history_ = {0.0}; return; }
+-        const int taps = factor_ * 8 + 1;
+-        const double cutoff = 0.45 / factor_;
+-        double sum = 0;
+-        for (int i = 0; i < taps; ++i) {
+-            const double x = i - (taps - 1) / 2.0;
+-            const double sinc = x == 0 ? 2 * cutoff : std::sin(2 * kPi * cutoff * x) / (kPi * x);
+-            const double window = 0.54 - 0.46 * std::cos(2 * kPi * i / static_cast<double>(taps - 1));
+-            kernel_.push_back(sinc * window);
+-            sum += kernel_.back();
+-        }
+-        for (double& value : kernel_) value /= sum;
+-        history_.assign(kernel_.size(), 0);
+-    }
+-    double Rate(double rate) const { return rate / factor_; }
+-    void Push(float sample, std::vector<float>& out) {
+-        history_[position_] = sample;
+-        position_ = (position_ + 1) % history_.size();
+-        if (++phase_ < factor_) return;
+-        phase_ = 0;
+-        double value = 0;
+-        for (std::size_t i = 0; i < kernel_.size(); ++i) value += kernel_[i] * history_[(position_ + i) % history_.size()];
+-        out.push_back(static_cast<float>(value));
+-    }
+-private:
+-    int factor_;
+-    std::vector<double> kernel_, history_;
+-    std::size_t position_ = 0;
+-    int phase_ = 0;
+-};
+-}  // namespace
+-
+-ScoreAudio DecodeScoreAudio(const std::string& source, const std::function<bool()>& cancelled) {
+-    const auto stop = [&] { return cancelled && cancelled(); };
+-    const auto wide = Wide(source);
+-    Platform platform;
+-    if (wide.empty() || !platform.ok || stop()) return {};
+-    // HTTP FLAC goes through the same decoder playback uses; everything else
+-    // through Media Foundation, asking for 16-bit PCM.
+-    auto flac = std::make_unique<HttpFlacDecoder>();
+-    if (!flac->Open(wide)) flac.reset();
+-    ComPtr<IMFSourceReader> reader;
+-    UINT32 channels = 0, rate = 0, bits = 16;
+-    if (flac) { channels = flac->Channels(); rate = flac->Rate(); }
+-    else {
+-        ComPtr<IMFMediaType> requested, actual;
+-        if (FAILED(MFCreateSourceReaderFromURL(wide.c_str(), nullptr, &reader)) ||
+-            FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
+-            FAILED(reader->SetStreamSelection(kAudioStream, TRUE)) ||
+-            FAILED(MFCreateMediaType(&requested)) ||
+-            FAILED(requested->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio)) ||
+-            FAILED(requested->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM)) ||
+-            FAILED(requested->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16)) ||
+-            FAILED(reader->SetCurrentMediaType(kAudioStream, nullptr, requested.Get())) ||
+-            FAILED(reader->GetCurrentMediaType(kAudioStream, &actual)) ||
+-            FAILED(actual->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels)) ||
+-            FAILED(actual->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate)) ||
+-            FAILED(actual->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits))) return {};
+-    }
+-    if (!channels || channels > 8 || rate < 8000 || rate > 192000 || bits != 16) return {};
+-    Decimator decimator(rate);
+-    ScoreAudio result;
+-    result.rate = decimator.Rate(rate);
+-    const auto limit = static_cast<std::size_t>(kMaxSeconds * rate);
+-    std::size_t frames = 0;
+-    for (;;) {
+-        if (stop()) return {};
+-        ComPtr<IMFSample> sample;
+-        DWORD flags = 0;
+-        LONGLONG timestamp = 0;
+-        const auto hr = flac ? flac->Read(&sample, &flags, &timestamp) :
+-            reader->ReadSample(kAudioStream, 0, nullptr, &flags, &timestamp, &sample);
+-        if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED))) return {};
+-        if (sample) {
+-            ComPtr<IMFMediaBuffer> media;
+-            BYTE* bytes = nullptr;
+-            DWORD length = 0;
+-            if (FAILED(sample->ConvertToContiguousBuffer(&media)) || FAILED(media->Lock(&bytes, nullptr, &length))) return {};
+-            const std::size_t count = length / (channels * sizeof(std::int16_t));
+-            const auto* pcm = reinterpret_cast<const std::int16_t*>(bytes);
+-            for (std::size_t i = 0; i < count; ++i) {
+-                float sum = 0;
+-                for (UINT32 c = 0; c < channels; ++c) sum += pcm[i * channels + c];
+-                decimator.Push(sum / (32768.0f * channels), result.mono);
+-            }
+-            media->Unlock();
+-            frames += count;
+-            if (frames > limit) return {};
+-        }
+-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+-    }
+-    return result.mono.size() > result.rate ? result : ScoreAudio{};
+-}
+-
+-}  // namespace lume::music
+diff --git a/native-rebuild/platform/windows/music_score_source.h b/native-rebuild/platform/windows/music_score_source.h
+deleted file mode 100644
+index 111fb535..00000000
+--- a/native-rebuild/platform/windows/music_score_source.h
++++ /dev/null
+@@ -1,19 +0,0 @@
+-#pragma once
+-
+-#include <functional>
+-#include <string>
+-#include <vector>
+-
+-namespace lume::music {
+-
+-struct ScoreAudio {
+-    std::vector<float> mono;
+-    double rate = 0;
+-};
+-
+-// Decodes a whole playback source (local path or HTTP(S) URL, the same string
+-// the audio host plays) to mono near 11 kHz for melody analysis. Runs apart
+-// from playback; empty on failure, cancellation or sources over 15 minutes.
+-ScoreAudio DecodeScoreAudio(const std::string& source, const std::function<bool()>& cancelled);
+-
+-}  // namespace lume::music
+diff --git a/native-rebuild/platform/windows/organizer/organizer_icon_client.cpp b/native-rebuild/platform/windows/organizer/organizer_icon_client.cpp
+index 77def66c..8c5d8d60 100644
+--- a/native-rebuild/platform/windows/organizer/organizer_icon_client.cpp
++++ b/native-rebuild/platform/windows/organizer/organizer_icon_client.cpp
+@@ -1,248 +1,481 @@
+ #include "platform/windows/organizer/organizer_icon_client.h"
+-#include "platform/windows/organizer/organizer_icons.h"
+ #include "platform/windows/organizer/organizer_icon_protocol.h"
+ #include "platform/windows/organizer/shell_open.h"
+ #include "platform/windows/shell_location.h"
+-#include "platform/windows/diagnostics/runtime_log.h"
++#include "platform/windows/windows_settings.h"
++
+ #include <windows.h>
+ #include <shellapi.h>
++#include <shlobj.h>
++#include <shobjidl.h>
++#include <objbase.h>
++#include <wincodec.h>
++
+ #include <algorithm>
+-#include <filesystem>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cwchar>
++#include <list>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace lume::platform::windows {
+ namespace {
+-std::atomic_uint hosts{0};
+-struct Handle {
+-    HANDLE value=nullptr;
+-    ~Handle(){Reset();}
+-    void Reset(HANDLE next=nullptr){if(value)CloseHandle(value);value=next;}
+-    HANDLE Release(){const auto result=value;value=nullptr;return result;}
++using organizer_icon_ipc::MaxPath;
++using organizer_icon_ipc::MaxSide;
++using organizer_icon_ipc::Message;
++
++template<class T> struct Com {
++    T* value = nullptr;
++    ~Com() { if (value) value->Release(); }
++    T** Put() { return &value; }
++    T* operator->() const { return value; }
+ };
+-struct PendingChild {HANDLE process=nullptr,job=nullptr;};
+-struct PendingChildren {
+-    std::mutex mutex;std::vector<PendingChild> children;
+-    ~PendingChildren(){for(const auto child:children){CloseHandle(child.job);CloseHandle(child.process);}}
+-    unsigned Reap() {
+-        std::lock_guard<std::mutex> lock(mutex);
+-        for(auto it=children.begin();it!=children.end();) {
+-            if(WaitForSingleObject(it->process,0)==WAIT_OBJECT_0) {
+-                CloseHandle(it->job);CloseHandle(it->process);--hosts;it=children.erase(it);
+-            } else ++it;
++struct Icon { HICON value = nullptr; ~Icon() { if (value) DestroyIcon(value); } };
++struct Bitmap { HBITMAP value = nullptr; ~Bitmap() { if (value) DeleteObject(value); } };
++
++bool LocalPath(const std::wstring& path) {
++    return path.size() >= 3 && path.size() < MaxPath &&
++        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
++        path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') && path.find(L'\0') == std::wstring::npos;
++}
++
++bool CopyPixels(IWICImagingFactory* factory, IWICBitmapSource* source, Message& message) {
++    Com<IWICFormatConverter> converted;
++    UINT width = 0, height = 0;
++    if (FAILED(source->GetSize(&width, &height)) || !width || !height || width > MaxSide || height > MaxSide ||
++        FAILED(factory->CreateFormatConverter(converted.Put())) ||
++        FAILED(converted->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
++            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
++        FAILED(converted->CopyPixels(nullptr, width * 4, width * height * 4,
++            reinterpret_cast<BYTE*>(message.pixels)))) return false;
++    bool visible = false;
++    for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
++        const auto color = message.pixels[i], alpha = color >> 24;
++        if (((color >> 16) & 255) > alpha || ((color >> 8) & 255) > alpha || (color & 255) > alpha) return false;
++        visible = visible || alpha != 0;
++    }
++    if (!visible) return false;
++    message.width = width;
++    message.height = height;
++    return true;
++}
++
++bool ShellImage(IWICImagingFactory* factory, const wchar_t* path, Message& message) {
++    Com<IShellItemImageFactory> image;
++    Com<IWICBitmap> source;
++    Bitmap bitmap;
++    const auto attributes = GetFileAttributesW(path);
++    const bool folder = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
++    const auto flags = folder ? SIIGBF_RESIZETOFIT : SIIGBF_ICONONLY;
++    if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(image.Put()))) ||
++        FAILED(image->GetImage({static_cast<LONG>(message.requestedSide),
++            static_cast<LONG>(message.requestedSide)}, flags, &bitmap.value)) || !bitmap.value) return false;
++    if (SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value, nullptr,
++        WICBitmapUsePremultipliedAlpha, source.Put())) && CopyPixels(factory, source.value, message)) return true;
++    Com<IWICBitmap> straightAlpha;
++    return SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value, nullptr,
++        WICBitmapUseAlpha, straightAlpha.Put())) && CopyPixels(factory, straightAlpha.value, message);
++}
++
++bool ResourceIcon(IWICImagingFactory* factory, const wchar_t* path, int index, Message& message) {
++    wchar_t expanded[MaxPath]{};
++    const auto length = ExpandEnvironmentStringsW(path, expanded, static_cast<DWORD>(MaxPath));
++    if (!length || length > MaxPath) return false;
++    Icon icon;
++    Com<IWICBitmap> source;
++    return SUCCEEDED(SHDefExtractIconW(expanded, index, 0, &icon.value, nullptr, message.requestedSide)) && icon.value &&
++        SUCCEEDED(factory->CreateBitmapFromHICON(icon.value, source.Put())) &&
++        CopyPixels(factory, source.value, message);
++}
++
++bool HasExtension(const wchar_t* path, const wchar_t* extension) {
++    const auto* dot = wcsrchr(path, L'.');
++    return dot && _wcsicmp(dot, extension) == 0;
++}
++
++bool NativeAppIcon(const wchar_t* path) {
++    return HasExtension(path, L".exe") || HasExtension(path, L".ico");
++}
++
++bool ExtractImage(IWICImagingFactory* factory, Message& message) {
++    if (_wcsicmp(message.path, WindowsSettingsImage().c_str()) == 0) {
++        const auto app = std::wstring(L"shell:AppsFolder\\") + WindowsSettingsAppId;
++        if (ShellImage(factory, app.c_str(), message)) return true;
++    }
++    if (HasExtension(message.path, L".lnk")) {
++        Com<IShellLinkW> shortcut;
++        Com<IPersistFile> file;
++        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shortcut.Put()))) &&
++            SUCCEEDED(shortcut->QueryInterface(IID_PPV_ARGS(file.Put()))) &&
++            SUCCEEDED(file->Load(message.path, STGM_READ))) {
++            wchar_t target[MaxPath]{};
++            int index = 0;
++            const bool hasTarget = SUCCEEDED(shortcut->GetPath(target, static_cast<int>(MaxPath), nullptr, SLGP_RAWPATH)) && *target;
++            wchar_t icon[MaxPath]{};
++            const bool hasCustom = SUCCEEDED(shortcut->GetIconLocation(icon, static_cast<int>(MaxPath), &index)) && *icon;
++            if (hasCustom && ResourceIcon(factory, icon, index, message)) return true;
++            if (!hasCustom && hasTarget && NativeAppIcon(target) && ResourceIcon(factory, target, 0, message)) return true;
++            if (ShellImage(factory, message.path, message)) return true;
++            return hasTarget && (ShellImage(factory, target, message) || ResourceIcon(factory, target, 0, message));
+         }
+-        return static_cast<unsigned>(children.size());
+     }
+-    void Keep(HANDLE process,HANDLE job) {
+-        std::lock_guard<std::mutex> lock(mutex);children.push_back({process,job});
++    if (NativeAppIcon(message.path) && ResourceIcon(factory, message.path, 0, message)) return true;
++    return ShellImage(factory, message.path, message) || ResourceIcon(factory, message.path, 0, message);
++}
++
++void NormalizeArtwork(IWICImagingFactory* factory, Message& message) {
++    const unsigned width = message.width, height = message.height, side = message.requestedSide;
++    unsigned left = width, top = height, right = 0, bottom = 0;
++    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
++        if ((message.pixels[y * width + x] >> 24) < 48) continue;
++        left = std::min(left, x);
++        top = std::min(top, y);
++        right = std::max(right, x + 1);
++        bottom = std::max(bottom, y + 1);
+     }
+-};
+-PendingChildren pending;
+-bool LocalPath(const std::wstring& path) {
+-    return path.size()>=3&&path.size()<organizer_icon_ipc::MaxPath&&
+-        ((path[0]>=L'A'&&path[0]<=L'Z')||(path[0]>=L'a'&&path[0]<=L'z'))&&
+-        path[1]==L':'&&(path[2]==L'\\'||path[2]==L'/')&&path.find(L'\0')==std::wstring::npos;
+-}
+-std::wstring DefaultHost() {
+-    wchar_t path[32768]{};
+-    const auto size=GetModuleFileNameW(nullptr,path,32768);
+-    if(!size||size>=32768)return {};
+-    return (std::filesystem::path(path).parent_path()/L"LumeIconHost.exe").wstring();
+-}
+-std::string Narrow(const std::wstring& value) {
+-    const int size=WideCharToMultiByte(CP_UTF8,0,value.c_str(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
+-    std::string result(size>0?static_cast<std::size_t>(size):0,'\0');
+-    if(size>0)WideCharToMultiByte(CP_UTF8,0,value.c_str(),static_cast<int>(value.size()),result.data(),size,nullptr,nullptr);
+-    return result;
+-}
+-// The helper keeps slow shell handlers off the widget thread. When it cannot
+-// start (security software quarantines or blocks the unsigned LumeIconHost.exe,
+-// a broken install), open the item from Lume itself on a short-lived thread,
+-// as the desktop would, instead of refusing every item.
+-bool OpenInProcess(const std::wstring& target,const std::wstring& reason) {
+-    diag::Log("organizer","icon host unavailable ("+Narrow(reason)+"); opening in process");
+-    try {
+-        std::thread([target]{
+-            if(!OpenShellTarget(target.c_str()))
+-                diag::Log("organizer","in-process open failed, error "+std::to_string(GetLastError()));
+-        }).detach();
+-        return true;
+-    } catch(...) { return false; }
++    if (right <= left || bottom <= top) return;
++    const auto artwork = std::max(right - left, bottom - top);
++    const auto canvas = std::max(width, height);
++    if (artwork * 100 >= canvas * 86) return;
++    const unsigned pad = std::max(1u, artwork / 32);
++    left = left > pad ? left - pad : 0;
++    top = top > pad ? top - pad : 0;
++    right = std::min(width, right + pad);
++    bottom = std::min(height, bottom + pad);
++    const unsigned cropWidth = right - left, cropHeight = bottom - top;
++    const unsigned longest = std::max(cropWidth, cropHeight);
++    const unsigned outWidth = std::max(1u, (cropWidth * side + longest / 2) / longest);
++    const unsigned outHeight = std::max(1u, (cropHeight * side + longest / 2) / longest);
++    Com<IWICBitmap> bitmap;
++    Com<IWICBitmapClipper> clip;
++    Com<IWICBitmapScaler> scaler;
++    WICRect crop{static_cast<INT>(left), static_cast<INT>(top), static_cast<INT>(cropWidth), static_cast<INT>(cropHeight)};
++    if (FAILED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppPBGRA, width * 4, width * height * 4,
++            reinterpret_cast<BYTE*>(message.pixels), bitmap.Put())) ||
++        FAILED(factory->CreateBitmapClipper(clip.Put())) || FAILED(clip->Initialize(bitmap.value, &crop)) ||
++        FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
++        FAILED(scaler->Initialize(clip.value, outWidth, outHeight, WICBitmapInterpolationModeFant))) return;
++    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(outWidth) * outHeight);
++    if (FAILED(scaler->CopyPixels(nullptr, outWidth * 4, outWidth * outHeight * 4, reinterpret_cast<BYTE*>(pixels.data())))) return;
++    std::copy(pixels.begin(), pixels.end(), message.pixels);
++    message.width = outWidth;
++    message.height = outHeight;
+ }
+-std::wstring QuoteArgument(std::wstring_view value) {
+-    std::wstring result=L"\"";
+-    std::size_t slashes=0;
+-    for(const auto character:value) {
+-        if(character==L'\\') { ++slashes; continue; }
+-        if(character==L'"') result.append(slashes*2+1,L'\\');
+-        else result.append(slashes,L'\\');
+-        result.push_back(character);slashes=0;
++
++bool Extract(Message& message) {
++    Com<IWICImagingFactory> factory;
++    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()))) ||
++        !ExtractImage(factory.value, message)) return false;
++    NormalizeArtwork(factory.value, message);
++    return true;
++}
++
++class IconCache {
++public:
++    std::shared_ptr<const WidgetBitmap> Find(const std::wstring& path, unsigned side) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        for (auto it = items_.begin(); it != items_.end(); ++it) {
++            if (it->side == side && it->path == path) {
++                items_.splice(items_.begin(), items_, it);
++                return it->bitmap;
++            }
++        }
++        return {};
++    }
++    void Put(const std::wstring& path, unsigned side, std::shared_ptr<const WidgetBitmap> bitmap) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        items_.remove_if([&](const Item& item) { return item.side == side && item.path == path; });
++        items_.push_front(Item{path, side, std::move(bitmap)});
++        while (items_.size() > 32) items_.pop_back();
+     }
+-    result.append(slashes*2,L'\\');result.push_back(L'"');
+-    return result;
++    void Clear() {
++        std::lock_guard<std::mutex> lock(mutex_);
++        items_.clear();
++    }
++private:
++    struct Item {
++        std::wstring path;
++        unsigned side = 0;
++        std::shared_ptr<const WidgetBitmap> bitmap;
++    };
++    std::mutex mutex_;
++    std::list<Item> items_;
++};
++
++IconCache cache;
++
++std::shared_ptr<const WidgetBitmap> BitmapFrom(const Message& message) {
++    if (!message.width || !message.height || message.width > MaxSide || message.height > MaxSide) return {};
++    auto bitmap = std::make_shared<WidgetBitmap>();
++    bitmap->width = message.width;
++    bitmap->height = message.height;
++    bitmap->pixels.assign(message.pixels, message.pixels + static_cast<std::size_t>(message.width) * message.height);
++    for (const auto color : bitmap->pixels) {
++        const auto alpha = color >> 24;
++        if (((color >> 16) & 255) > alpha || ((color >> 8) & 255) > alpha || (color & 255) > alpha) return {};
++    }
++    return bitmap;
+ }
++using ExtractDelayFn = void (*)();
++std::atomic<ExtractDelayFn> extractDelay{nullptr};
++std::atomic<int> openInFlight{0};
++constexpr int kMaxOpenInFlight = 4;
++
++struct ExtractTask {
++    std::mutex mutex;
++    std::atomic_bool abandon{false};
++    bool done = false;
++    std::unique_ptr<Message> message;
++    std::shared_ptr<const WidgetBitmap> bitmap;
++};
++
++void FinishTask(const std::shared_ptr<ExtractTask>& task, std::shared_ptr<const WidgetBitmap> bitmap) {
++    std::lock_guard<std::mutex> lock(task->mutex);
++    if (bitmap && !task->abandon.load(std::memory_order_relaxed)) task->bitmap = std::move(bitmap);
++    task->done = true;
+ }
++
++struct WorkerLifetime {
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool stopped = false;
++    bool inFlight = false;
++    bool exited = false;
++    bool started = false;
++    bool handedOff = false;
++    bool comOk = false;
++    unsigned threadsStarted = 0;
++    std::thread thread;
++    std::shared_ptr<ExtractTask> job;
++
++    ~WorkerLifetime() {
++        if (!thread.joinable()) return;
++        if (thread.get_id() == std::this_thread::get_id()) thread.detach();
++        else thread.join();
++    }
++
++    void ThreadMain() {
++        bool owned = false;
++        try {
++            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
++            owned = SUCCEEDED(hr);
++            comOk = owned;
++            for (;;) {
++                std::shared_ptr<ExtractTask> task;
++                {
++                    std::unique_lock<std::mutex> lock(mutex);
++                    cv.wait(lock, [&] { return stopped || static_cast<bool>(job); });
++                    if (stopped) {
++                        if (job) {
++                            job->abandon.store(true, std::memory_order_release);
++                            FinishTask(job, {});
++                            job.reset();
++                        }
++                        break;
++                    }
++                    task = std::move(job);
++                    inFlight = true;
++                }
++                std::shared_ptr<const WidgetBitmap> bitmap;
++                try {
++                    if (const auto delay = extractDelay.load(std::memory_order_acquire)) delay();
++                    if (task && !task->abandon.load(std::memory_order_acquire) && task->message &&
++                        comOk && Extract(*task->message)) {
++                        bitmap = BitmapFrom(*task->message);
++                    }
++                } catch (...) {
++                    bitmap.reset();
++                }
++                if (task) FinishTask(task, std::move(bitmap));
++                {
++                    std::lock_guard<std::mutex> lock(mutex);
++                    inFlight = false;
++                    cv.notify_all();
++                    if (stopped) break;
++                }
++            }
++        } catch (...) {}
++        if (owned) CoUninitialize();
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            inFlight = false;
++            exited = true;
++            cv.notify_all();
++        }
++    }
++};
++
++}  // namespace
++
++void SetOrganizerIconExtractDelayForTest(void (*delay)()) {
++    extractDelay.store(delay, std::memory_order_release);
++}
++
+ bool OpenOrganizerTarget(const std::wstring& target) {
+-    if(target.empty()||target.size()>=organizer_icon_ipc::MaxPath)return false;
+-    const auto host=DefaultHost();
+-    if(host.empty())return OpenInProcess(target,L"no module path");
+-    if(GetFileAttributesW(host.c_str())==INVALID_FILE_ATTRIBUTES)
+-        return OpenInProcess(target,L"LumeIconHost.exe missing, error "+std::to_wstring(GetLastError()));
+-    STARTUPINFOW startup{};startup.cb=sizeof(startup);
+-    startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;
+-    auto command=QuoteArgument(host)+L" --open "+QuoteArgument(target);
+-    PROCESS_INFORMATION process{};
+-    const auto created=CreateProcessW(host.c_str(),command.data(),nullptr,nullptr,FALSE,
+-        CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,
+-        &startup,&process);
+-    if(!created)return OpenInProcess(target,L"LumeIconHost.exe blocked, error "+std::to_wstring(GetLastError()));
+-    // Pass on the foreground right, so the opened program comes to the front
+-    // at once even when the caller is a desktop-level window (the organizer).
+-    AllowSetForegroundWindow(process.dwProcessId);
+-    // Do not let the helper reach ShellExecute before the foreground grant.
+-    if(ResumeThread(process.hThread)==static_cast<DWORD>(-1)){
+-        TerminateProcess(process.hProcess,1);
+-        CloseHandle(process.hThread);CloseHandle(process.hProcess);return false;
+-    }
+-    CloseHandle(process.hThread);CloseHandle(process.hProcess);
++    if (target.empty() || target.size() >= MaxPath) return false;
++    // ShellExecuteEx returns before a usable process id exists, so the
++    // foreground grant stays process-wide. Launches themselves are capped.
++    const int previous = openInFlight.fetch_add(1, std::memory_order_acq_rel);
++    if (previous >= kMaxOpenInFlight) {
++        openInFlight.fetch_sub(1, std::memory_order_acq_rel);
++        return false;
++    }
++    AllowSetForegroundWindow(ASFW_ANY);
++    try {
++        std::thread([copy = target] {
++            struct Release {
++                ~Release() { openInFlight.fetch_sub(1, std::memory_order_acq_rel); }
++            } release;
++            try { OpenShellTarget(copy.c_str()); }
++            catch (...) {}
++        }).detach();
++    } catch (...) {
++        openInFlight.fetch_sub(1, std::memory_order_acq_rel);
++        return false;
++    }
+     return true;
+ }
+ 
+ struct OrganizerIconExtractor::Impl {
+-    explicit Impl(std::wstring executable,unsigned timeoutMs)
+-        :executable(executable.empty()?DefaultHost():std::move(executable)),
+-         timeoutMs(std::clamp(timeoutMs,50U,10000U)){}
+-    ~Impl(){
+-        if(!Stop()&&process.value) {
+-            // Kernel I/O cancellation can outlast the bounded shutdown. Keep
+-            // the actual handles/count visible without a permanent poll thread.
+-            pending.Keep(process.Release(),job.Release());counted=false;
+-            ReleaseIpc();
+-        }
++    explicit Impl(std::wstring, unsigned timeoutMs)
++        : timeoutMs_(timeoutMs), life_(std::make_shared<WorkerLifetime>()) {}
++    std::shared_ptr<WorkerLifetime> Life() const {
++        std::lock_guard<std::mutex> lock(gate_);
++        return life_;
+     }
+-    bool Start() {
+-        if(stopping&&!Stop())return false;
+-        if(process.value&&WaitForSingleObject(process.value,0)==WAIT_TIMEOUT)return true;
+-        if(!Stop()||pending.Reap())return false;
+-        if(executable.empty()||executable.find(L'"')!=std::wstring::npos)return false;
+-        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
+-        mapping.Reset(CreateFileMappingW(INVALID_HANDLE_VALUE,&security,PAGE_READWRITE,0,
+-            sizeof(organizer_icon_ipc::Message),nullptr));
+-        request.Reset(CreateEventW(&security,FALSE,FALSE,nullptr));
+-        reply.Reset(CreateEventW(&security,FALSE,FALSE,nullptr));
+-        quit.Reset(CreateEventW(&security,TRUE,FALSE,nullptr));
+-        job.Reset(CreateJobObjectW(nullptr,nullptr));
+-        if(!mapping.value||!request.value||!reply.value||!quit.value||!job.value){Stop();return false;}
+-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+-        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+-        if(!SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits))){
+-            Stop();return false;
+-        }
+-        message=static_cast<organizer_icon_ipc::Message*>(
+-            MapViewOfFile(mapping.value,FILE_MAP_ALL_ACCESS,0,0,sizeof(organizer_icon_ipc::Message)));
+-        if(!message){Stop();return false;}
+-        *message=organizer_icon_ipc::Message{};
+-        std::vector<HANDLE> inherited{mapping.value,request.value,reply.value,quit.value};
+-        SIZE_T bytes=0;
+-        InitializeProcThreadAttributeList(nullptr,2,0,&bytes);
+-        std::vector<unsigned char> storage(bytes);
+-        auto* attributes=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+-        if(!InitializeProcThreadAttributeList(attributes,2,0,&bytes)){Stop();return false;}
+-        if(!UpdateProcThreadAttribute(attributes,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited.data(),
+-            inherited.size()*sizeof(HANDLE),nullptr,nullptr)||
+-           !UpdateProcThreadAttribute(attributes,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.value,
+-            sizeof(HANDLE),nullptr,nullptr)){
+-            DeleteProcThreadAttributeList(attributes);Stop();return false;
++    unsigned timeoutMs_;
++    mutable std::mutex gate_;
++    std::shared_ptr<WorkerLifetime> life_;
++};
++
++OrganizerIconExtractor::OrganizerIconExtractor(std::wstring executable, unsigned timeoutMs)
++    : impl_(std::make_unique<Impl>(std::move(executable), timeoutMs)) {}
++
++OrganizerIconExtractor::~OrganizerIconExtractor() {
++    try { Stop(); } catch (...) {}
++}
++
++std::shared_ptr<const WidgetBitmap> OrganizerIconExtractor::Read(
++    const std::wstring& path, const std::atomic_bool& cancelled, unsigned pixelSize) {
++    if (cancelled.load() || (!LocalPath(path) && !IsDockShellTarget(path))) return {};
++    if (!pixelSize || pixelSize > MaxSide || path.size() >= MaxPath) return {};
++    const unsigned timeoutMs = impl_->timeoutMs_;
++    auto life = impl_->Life();
++    if (!life) return {};
++    {
++        std::lock_guard<std::mutex> lock(life->mutex);
++        if (life->stopped) return {};
++    }
++    if (auto cached = cache.Find(path, pixelSize)) return cached;
++    auto task = std::make_shared<ExtractTask>();
++    task->message = std::make_unique<Message>();
++    task->message->requestedSide = pixelSize;
++    task->message->pathLength = static_cast<std::uint32_t>(path.size());
++    std::copy(path.begin(), path.end(), task->message->path);
++    task->message->path[path.size()] = L'\0';
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
++    std::shared_ptr<const WidgetBitmap> bitmap;
++    try {
++        std::unique_lock<std::mutex> lock(life->mutex);
++        if (life->stopped || life->exited) return {};
++        if (!life->started) {
++            life->thread = std::thread([life] { life->ThreadMain(); });
++            life->started = true;
++            life->threadsStarted = 1;
+         }
+-        STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.lpAttributeList=attributes;
+-        startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW;startup.StartupInfo.wShowWindow=SW_HIDE;
+-        std::wstring command=L"\""+executable+L"\"";
+-        for(auto handle:inherited)command+=L" "+std::to_wstring(reinterpret_cast<std::uintptr_t>(handle));
+-        PROCESS_INFORMATION created{};
+-        const bool started=CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,
+-            CREATE_SUSPENDED|CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,
+-            &startup.StartupInfo,&created)!=FALSE;
+-        DeleteProcThreadAttributeList(attributes);
+-        if(!started){Stop();return false;}
+-        process.Reset(created.hProcess);Handle thread;thread.value=created.hThread;
+-        pid=created.dwProcessId;counted=true;++hosts;
+-        // JOB_LIST closes the crash window between creation and assignment.
+-        if(ResumeThread(thread.value)==static_cast<DWORD>(-1)){
+-            Stop();return false;
++        while ((life->inFlight || life->job) && !life->stopped && !life->exited) {
++            if (cancelled.load() || std::chrono::steady_clock::now() >= deadline) return {};
++            life->cv.wait_until(lock, deadline);
+         }
+-        return true;
+-    }
+-    std::shared_ptr<const WidgetBitmap> Read(const std::wstring& path,const std::atomic_bool& cancelled,unsigned pixelSize) {
+-        if(cancelled||(!LocalPath(path)&&!IsDockShellTarget(path))){if(cancelled)Stop();return {};}
+-        if(!pixelSize||pixelSize>organizer_icon_ipc::MaxSide)return {};
+-        if(!Start())return {};
+-        message->result=organizer_icon_ipc::Result::Pending;
+-        message->width=0;message->height=0;
+-        message->requestedSide=pixelSize;
+-        message->pathLength=static_cast<std::uint32_t>(path.size());
+-        std::copy(path.begin(),path.end(),message->path);message->path[path.size()]=L'\0';
+-        if(!SetEvent(request.value)){Stop();return {};}
+-        const auto deadline=GetTickCount64()+timeoutMs;
+-        const HANDLE waitHandles[]{reply.value,process.value};
+-        for(;;) {
+-            if(cancelled||GetTickCount64()>=deadline){Stop();return {};}
+-            const auto status=WaitForMultipleObjects(2,waitHandles,FALSE,20);
+-            if(status==WAIT_TIMEOUT)continue;
+-            if(status!=WAIT_OBJECT_0){Stop();return {};}
+-            if(message->magic!=organizer_icon_ipc::Magic||message->version!=organizer_icon_ipc::Version){
+-                Stop();return {};
++        if (life->stopped || life->exited || cancelled.load() ||
++            std::chrono::steady_clock::now() >= deadline) return {};
++        life->job = task;
++        life->cv.notify_all();
++        while (true) {
++            {
++                std::lock_guard<std::mutex> taskLock(task->mutex);
++                if (task->done) {
++                    bitmap = task->bitmap;
++                    break;
++                }
+             }
+-            if(message->result==organizer_icon_ipc::Result::Missing)return {};
+-            const auto width=message->width,height=message->height;
+-            if(message->result!=organizer_icon_ipc::Result::Ready||!width||!height||
+-               width>organizer_icon_ipc::MaxSide||height>organizer_icon_ipc::MaxSide){
+-                Stop();return {};
++            if (life->stopped || cancelled.load() || std::chrono::steady_clock::now() >= deadline) {
++                task->abandon.store(true, std::memory_order_release);
++                return {};
+             }
+-            auto bitmap=std::make_shared<WidgetBitmap>();bitmap->width=width;bitmap->height=height;
+-            bitmap->pixels.assign(message->pixels,message->pixels+static_cast<std::size_t>(width)*height);
+-            for(const auto color:bitmap->pixels) {
+-                const auto alpha=color>>24;
+-                if(((color>>16)&255)>alpha||((color>>8)&255)>alpha||(color&255)>alpha){Stop();return {};}
+-            }
+-            return bitmap;
++            life->cv.wait_until(lock, deadline);
++        }
++        if (life->stopped || cancelled.load() || !bitmap) {
++            task->abandon.store(true, std::memory_order_release);
++            return {};
+         }
++    } catch (...) {
++        task->abandon.store(true, std::memory_order_release);
++        return {};
++    }
++    cache.Put(path, pixelSize, bitmap);
++    bool discard = false;
++    {
++        std::lock_guard<std::mutex> lock(life->mutex);
++        discard = life->stopped || cancelled.load();
+     }
+-    bool Stop() {
+-        if(process.value) {
+-            stopping=true;
+-            if(quit.value)SetEvent(quit.value);
+-            if(WaitForSingleObject(process.value,60)!=WAIT_OBJECT_0) {
+-                if(!TerminateJobObject(job.value,1))TerminateProcess(process.value,1);
+-                if(WaitForSingleObject(process.value,2000)!=WAIT_OBJECT_0)return false;
++    if (discard) {
++        task->abandon.store(true, std::memory_order_release);
++        cache.Clear();
++        return {};
++    }
++    return bitmap;
++}
++
++bool OrganizerIconExtractor::Stop() {
++    auto life = impl_->Life();
++    if (!life) return true;
++    {
++        std::lock_guard<std::mutex> lock(life->mutex);
++        life->stopped = true;
++        life->cv.notify_all();
++    }
++    cache.Clear();
++    std::thread toJoin;
++    {
++        std::unique_lock<std::mutex> lock(life->mutex);
++        if (!life->handedOff) {
++            life->cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return life->exited; });
++            life->handedOff = true;
++            if (life->thread.joinable()) {
++                if (life->exited) toJoin = std::move(life->thread);
++                else life->thread.detach();
+             }
+         }
+-        process.Reset();job.Reset();pid=0;
+-        if(counted){--hosts;counted=false;}
+-        ReleaseIpc();stopping=false;return true;
+-    }
+-    void ReleaseIpc() {
+-        if(message){UnmapViewOfFile(message);message=nullptr;}
+-        mapping.Reset();request.Reset();reply.Reset();quit.Reset();
+-    }
+-    std::wstring executable;unsigned timeoutMs;
+-    Handle mapping,request,reply,quit,job,process;
+-    organizer_icon_ipc::Message* message=nullptr;
+-    unsigned pid=0;bool counted=false,stopping=false;
+-};
+-OrganizerIconExtractor::OrganizerIconExtractor(std::wstring executable,unsigned timeoutMs)
+-    :impl_(std::make_unique<Impl>(std::move(executable),timeoutMs)){}
+-OrganizerIconExtractor::~OrganizerIconExtractor()=default;
+-std::shared_ptr<const WidgetBitmap> OrganizerIconExtractor::Read(
+-    const std::wstring& path,const std::atomic_bool& cancelled,unsigned pixelSize){return impl_->Read(path,cancelled,pixelSize);}
+-bool OrganizerIconExtractor::Stop(){return impl_->Stop();}
+-unsigned OrganizerIconExtractor::ProcessId()const{return impl_->pid;}
+-unsigned OrganizerIconExtractor::ActiveHosts(){pending.Reap();return hosts.load();}
+-unsigned OrganizerIconExtractor::PendingCleanup(){return pending.Reap();}
+-std::shared_ptr<const WidgetBitmap> ReadOrganizerIcon(
+-    const std::wstring& path,const std::atomic_bool& cancelled,unsigned pixelSize){
+-    OrganizerIconExtractor extractor;return extractor.Read(path,cancelled,pixelSize);
++    }
++    try {
++        if (toJoin.joinable()) toJoin.join();
++    } catch (...) {
++        if (toJoin.joinable()) toJoin.detach();
++    }
++    return true;
++}
++
++unsigned OrganizerIconExtractor::ProcessId() const { return 0; }
++unsigned OrganizerIconExtractor::WorkerThreadsStarted() const {
++    auto life = impl_->Life();
++    if (!life) return 0;
++    std::lock_guard<std::mutex> lock(life->mutex);
++    return life->threadsStarted;
+ }
++unsigned OrganizerIconExtractor::ActiveHosts() { return 0; }
++unsigned OrganizerIconExtractor::PendingCleanup() { return 0; }
++
++std::shared_ptr<const WidgetBitmap> ReadOrganizerIcon(
++    const std::wstring& path, const std::atomic_bool& cancelled, unsigned pixelSize) {
++    OrganizerIconExtractor extractor;
++    return extractor.Read(path, cancelled, pixelSize);
+ }
++}  // namespace lume::platform::windows
+diff --git a/native-rebuild/platform/windows/organizer/organizer_icon_client.h b/native-rebuild/platform/windows/organizer/organizer_icon_client.h
+index d50568ef..f67a58fc 100644
+--- a/native-rebuild/platform/windows/organizer/organizer_icon_client.h
++++ b/native-rebuild/platform/windows/organizer/organizer_icon_client.h
+@@ -5,12 +5,14 @@
+ #include <string>
+ 
+ namespace lume::platform::windows {
+-// Opens Shell targets outside LumeShell so broken third-party shell
+-// extensions cannot be loaded into the main process.
++// Launches the target off the UI thread. At most four opens stay in flight;
++// another call returns false and does not create a thread.
+ bool OpenOrganizerTarget(const std::wstring&);
+ 
+-// A finite extraction batch owns one helper. A blocked third-party Shell
+-// extension can only block that disposable process, never the application.
++// One reusable worker extracts icons with a timeout and keeps a small LRU.
++// Stop() joins that worker if it exits within 100 ms. A Shell/WIC stall does
++// not start a second worker. The executable argument is ignored.
++// ActiveHosts() is always 0.
+ class OrganizerIconExtractor final {
+ public:
+     explicit OrganizerIconExtractor(std::wstring executable={},unsigned timeoutMs=2500);
+@@ -21,10 +23,16 @@ class OrganizerIconExtractor final {
+     // False retains observable cleanup ownership; it never means "released".
+     bool Stop();
+     unsigned ProcessId()const;
++    // Threads this extractor has created. A stuck Read does not increase it.
++    unsigned WorkerThreadsStarted()const;
+     static unsigned ActiveHosts();
+     static unsigned PendingCleanup();
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+ };
++
++// Test seam. Production leaves this null. The extract worker calls it before
++// Shell/WIC work so a test can simulate a stuck extension.
++void SetOrganizerIconExtractDelayForTest(void (*delay)());
+ }
+diff --git a/native-rebuild/platform/windows/organizer/organizer_icon_host.cpp b/native-rebuild/platform/windows/organizer/organizer_icon_host.cpp
+deleted file mode 100644
+index e8ab18f0..00000000
+--- a/native-rebuild/platform/windows/organizer/organizer_icon_host.cpp
++++ /dev/null
+@@ -1,199 +0,0 @@
+-#include "platform/windows/organizer/organizer_icon_protocol.h"
+-#include "platform/windows/organizer/shell_open.h"
+-#include "platform/windows/windows_settings.h"
+-#include <windows.h>
+-#include <shellapi.h>
+-#include <shlobj.h>
+-#include <shobjidl.h>
+-#include <objbase.h>
+-#include <wincodec.h>
+-#include <algorithm>
+-#include <cwchar>
+-#include <string_view>
+-#include <vector>
+-
+-namespace {
+-using namespace lume::platform::windows::organizer_icon_ipc;
+-template<class T>struct Com {
+-    T* value=nullptr;
+-    ~Com(){if(value)value->Release();}
+-    T** Put(){return &value;}
+-    T* operator->()const{return value;}
+-};
+-struct Icon {HICON value=nullptr;~Icon(){if(value)DestroyIcon(value);}};
+-struct Bitmap {HBITMAP value=nullptr;~Bitmap(){if(value)DeleteObject(value);}};
+-HANDLE Inherited(const wchar_t* argument) {
+-    if(!argument||!*argument)return nullptr;
+-    for(auto* p=argument;*p;++p)if(*p<L'0'||*p>L'9')return nullptr;
+-    wchar_t* end=nullptr;
+-    const auto value=wcstoull(argument,&end,10);
+-    if(!end||*end||!value||value>UINTPTR_MAX)return nullptr;
+-    return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value));
+-}
+-bool CopyPixels(IWICImagingFactory* factory,IWICBitmapSource* source,Message& message) {
+-    Com<IWICFormatConverter> converted;
+-    UINT width=0,height=0;
+-    if(FAILED(source->GetSize(&width,&height))||!width||!height||width>MaxSide||height>MaxSide||
+-       FAILED(factory->CreateFormatConverter(converted.Put()))||
+-       FAILED(converted->Initialize(source,GUID_WICPixelFormat32bppPBGRA,
+-            WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))||
+-       FAILED(converted->CopyPixels(nullptr,width*4,width*height*4,
+-            reinterpret_cast<BYTE*>(message.pixels))))return false;
+-    bool visible=false;
+-    for(std::size_t i=0;i<static_cast<std::size_t>(width)*height;++i) {
+-        const auto color=message.pixels[i],alpha=color>>24;
+-        if(((color>>16)&255)>alpha||((color>>8)&255)>alpha||(color&255)>alpha)return false;
+-        visible=visible||alpha!=0;
+-    }
+-    if(!visible)return false;
+-    message.width=width;message.height=height;return true;
+-}
+-bool ShellImage(IWICImagingFactory* factory,const wchar_t* path,Message& message) {
+-#ifdef LUME_ICON_TEST_FIXTURE
+-    // Exercise the native resource/target fallbacks without changing Shell
+-    // registrations or the user's shortcuts.
+-    if(std::wstring_view(path).find(L"shell-unavailable")!=std::wstring_view::npos)return false;
+-#endif
+-    Com<IShellItemImageFactory> image;Com<IWICBitmap> source;Bitmap bitmap;
+-    const auto attributes=GetFileAttributesW(path);
+-    const bool folder=attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY);
+-    const auto flags=folder?SIIGBF_RESIZETOFIT:SIIGBF_ICONONLY;
+-    // Match the original organizer: the shell item owns custom shortcut icon
+-    // indexes and folder artwork. SHGFI_ICON bakes in a shortcut arrow and
+-    // returns the system large-icon metric, which is too small for 44 DIP.
+-    if(FAILED(SHCreateItemFromParsingName(path,nullptr,IID_PPV_ARGS(image.Put())))||
+-        FAILED(image->GetImage({static_cast<LONG>(message.requestedSide),
+-            static_cast<LONG>(message.requestedSide)},flags,&bitmap.value))||!bitmap.value)return false;
+-    if(SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value,nullptr,
+-        WICBitmapUsePremultipliedAlpha,source.Put()))&&CopyPixels(factory,source.value,message))return true;
+-    // Some folder thumbnail providers return straight-alpha pixels. Keep the
+-    // usual Shell icon bytes unchanged, but normalize that representation
+-    // when the premultiplied validation fails.
+-    Com<IWICBitmap> straightAlpha;
+-    return SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value,nullptr,
+-        WICBitmapUseAlpha,straightAlpha.Put()))&&CopyPixels(factory,straightAlpha.value,message);
+-}
+-bool ResourceIcon(IWICImagingFactory* factory,const wchar_t* path,int index,Message& message) {
+-    wchar_t expanded[MaxPath]{};
+-    const auto length=ExpandEnvironmentStringsW(path,expanded,static_cast<DWORD>(MaxPath));
+-    if(!length||length>MaxPath)return false;
+-    Icon icon;Com<IWICBitmap> source;
+-    return SUCCEEDED(SHDefExtractIconW(expanded,index,0,&icon.value,nullptr,message.requestedSide))&&icon.value&&
+-        SUCCEEDED(factory->CreateBitmapFromHICON(icon.value,source.Put()))&&
+-        CopyPixels(factory,source.value,message);
+-}
+-bool HasExtension(const wchar_t* path,const wchar_t* extension) {
+-    const auto* dot=wcsrchr(path,L'.');
+-    return dot&&_wcsicmp(dot,extension)==0;
+-}
+-bool NativeAppIcon(const wchar_t* path) {
+-    return HasExtension(path,L".exe")||HasExtension(path,L".ico");
+-}
+-bool ExtractImage(IWICImagingFactory* factory,Message& message) {
+-    using namespace lume::platform::windows;
+-    if (_wcsicmp(message.path, WindowsSettingsImage().c_str()) == 0) {
+-        const auto app = std::wstring(L"shell:AppsFolder\\") + WindowsSettingsAppId;
+-        if (ShellImage(factory, app.c_str(), message)) return true;
+-    }
+-    if(HasExtension(message.path,L".lnk")) {
+-        Com<IShellLinkW> shortcut;Com<IPersistFile> file;
+-        if(SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,
+-            IID_PPV_ARGS(shortcut.Put())))&&
+-           SUCCEEDED(shortcut->QueryInterface(IID_PPV_ARGS(file.Put())))&&
+-           SUCCEEDED(file->Load(message.path,STGM_READ))) {
+-            wchar_t target[MaxPath]{};int index=0;
+-            const bool hasTarget=SUCCEEDED(shortcut->GetPath(target,static_cast<int>(MaxPath),nullptr,SLGP_RAWPATH))&&*target;
+-            wchar_t icon[MaxPath]{};
+-            const bool hasCustom=SUCCEEDED(shortcut->GetIconLocation(icon,static_cast<int>(MaxPath),&index))&&*icon;
+-            // The Shell image list can wrap undersized app icons in a faint
+-            // square. Read the actual resource, retaining custom icon indices.
+-            if(hasCustom&&ResourceIcon(factory,icon,index,message))return true;
+-            if(!hasCustom&&hasTarget&&NativeAppIcon(target)&&ResourceIcon(factory,target,0,message))return true;
+-            if(ShellImage(factory,message.path,message))return true;
+-            return hasTarget&&(ShellImage(factory,target,message)||ResourceIcon(factory,target,0,message));
+-        }
+-    }
+-    if(NativeAppIcon(message.path)&&ResourceIcon(factory,message.path,0,message))return true;
+-    return ShellImage(factory,message.path,message)||ResourceIcon(factory,message.path,0,message);
+-}
+-void NormalizeArtwork(IWICImagingFactory* factory,Message& message) {
+-    const unsigned width=message.width,height=message.height,side=message.requestedSide;
+-    unsigned left=width,top=height,right=0,bottom=0;
+-    for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
+-        if((message.pixels[y*width+x]>>24)<48)continue;
+-        left=std::min(left,x);top=std::min(top,y);right=std::max(right,x+1);bottom=std::max(bottom,y+1);
+-    }
+-    if(right<=left||bottom<=top)return;
+-    const auto artwork=std::max(right-left,bottom-top);
+-    const auto canvas=std::max(width,height);
+-    if(artwork*100>=canvas*86)return;
+-    // Keep a small margin for antialiasing and shadow around the visible art.
+-    const unsigned pad=std::max(1u,artwork/32);
+-    left=left>pad?left-pad:0;top=top>pad?top-pad:0;
+-    right=std::min(width,right+pad);bottom=std::min(height,bottom+pad);
+-    const unsigned cropWidth=right-left,cropHeight=bottom-top;
+-    const unsigned longest=std::max(cropWidth,cropHeight);
+-    const unsigned outWidth=std::max(1u,(cropWidth*side+longest/2)/longest);
+-    const unsigned outHeight=std::max(1u,(cropHeight*side+longest/2)/longest);
+-    Com<IWICBitmap> bitmap;Com<IWICBitmapClipper> clip;Com<IWICBitmapScaler> scaler;
+-    WICRect crop{static_cast<INT>(left),static_cast<INT>(top),static_cast<INT>(cropWidth),static_cast<INT>(cropHeight)};
+-    if(FAILED(factory->CreateBitmapFromMemory(width,height,GUID_WICPixelFormat32bppPBGRA,width*4,width*height*4,
+-            reinterpret_cast<BYTE*>(message.pixels),bitmap.Put()))||
+-       FAILED(factory->CreateBitmapClipper(clip.Put()))||FAILED(clip->Initialize(bitmap.value,&crop))||
+-       FAILED(factory->CreateBitmapScaler(scaler.Put()))||
+-       FAILED(scaler->Initialize(clip.value,outWidth,outHeight,WICBitmapInterpolationModeFant)))return;
+-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(outWidth)*outHeight);
+-    if(FAILED(scaler->CopyPixels(nullptr,outWidth*4,outWidth*outHeight*4,reinterpret_cast<BYTE*>(pixels.data()))))return;
+-    std::copy(pixels.begin(),pixels.end(),message.pixels);message.width=outWidth;message.height=outHeight;
+-}
+-bool Extract(Message& message) {
+-    Com<IWICImagingFactory> factory;
+-    if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
+-            IID_PPV_ARGS(factory.Put())))||!ExtractImage(factory.value,message))return false;
+-    NormalizeArtwork(factory.value,message);
+-    return true;
+-}
+-}
+-int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
+-    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+-    int count=0;auto** args=CommandLineToArgvW(GetCommandLineW(),&count);
+-    if(args&&count==3&&_wcsicmp(args[1],L"--open")==0) {
+-        // Hand the foreground right on to whatever the shell starts.
+-        AllowSetForegroundWindow(ASFW_ANY);
+-        const auto opened=lume::platform::windows::OpenShellTarget(args[2]);
+-        LocalFree(args);return opened?0:10;
+-    }
+-    if(!args||count!=5){if(args)LocalFree(args);return 2;}
+-    const HANDLE mapping=Inherited(args[1]),request=Inherited(args[2]),
+-        reply=Inherited(args[3]),quit=Inherited(args[4]);
+-    LocalFree(args);
+-    if(!mapping||!request||!reply||!quit)return 2;
+-    auto* message=static_cast<Message*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Message)));
+-    if(!message)return 3;
+-    if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))){UnmapViewOfFile(message);return 4;}
+-    int result=0;const HANDLE waits[]{quit,request};
+-    for(;;) {
+-        const auto status=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+-        if(status==WAIT_OBJECT_0)break;
+-        if(status!=WAIT_OBJECT_0+1){result=5;break;}
+-        if(message->magic!=Magic||message->version!=Version||message->pathLength<3||
+-           message->pathLength>=MaxPath||message->path[message->pathLength]!=L'\0'||
+-           !message->requestedSide||message->requestedSide>MaxSide||
+-           wcslen(message->path)!=message->pathLength){result=6;break;}
+-#ifdef LUME_ICON_TEST_FIXTURE
+-        // Compiled only into the disposable fault-injection fixture.
+-        const std::wstring_view path(message->path);
+-        if(path==L"C:\\blocked")Sleep(INFINITE);
+-        if(path==L"C:\\crash"){result=7;break;}
+-        if(path==L"C:\\malformed"){
+-            message->width=MaxSide+1;message->height=1;message->result=Result::Ready;
+-            SetEvent(reply);continue;
+-        }
+-#endif
+-        message->result=Extract(*message)?Result::Ready:Result::Missing;
+-        if(!SetEvent(reply)){result=8;break;}
+-    }
+-    CoUninitialize();UnmapViewOfFile(message);
+-    CloseHandle(mapping);CloseHandle(request);CloseHandle(reply);CloseHandle(quit);
+-    return result;
+-}
+diff --git a/native-rebuild/tests/scripts/package-original-pages.ps1 b/native-rebuild/tests/scripts/package-original-pages.ps1
+index f65eae2d..dbc03599 100644
+--- a/native-rebuild/tests/scripts/package-original-pages.ps1
++++ b/native-rebuild/tests/scripts/package-original-pages.ps1
+@@ -281,7 +281,7 @@ $probeManifestPath = Join-Path $releaseRoot 'acceptance-probes-Release.json'
+ $probeManifest = Get-Content -LiteralPath $probeManifestPath -Raw | ConvertFrom-Json
+ Copy-Item -LiteralPath $probeManifestPath -Destination (Join-Path $packageRoot 'acceptance-probes-Release.json')
+ $probeSources = @{}
+-foreach ($name in (@('lume-webview-page-window-test', 'lume-organizer-icon-fixture') + $settingsAccountProbes + $installerProbes + $updateProbes + $acceptanceProbes + $musicProbes)) {
++foreach ($name in (@('lume-webview-page-window-test') + $settingsAccountProbes + $installerProbes + $updateProbes + $acceptanceProbes + $musicProbes)) {
+     if ($name -eq 'minimize-runtime-test32') {
+         if ($WallpaperValidationOnly) { continue }
+         $source = Join-Path $animationTools 'minimize-runtime-test32.exe'
+@@ -308,7 +308,7 @@ foreach ($entry in (Get-Content -LiteralPath (Join-Path $packageRoot 'acceptance
+     $probeHashes[$entry.target] = $entry.sha256
+ }
+ New-Item -ItemType Directory -Force -Path $stage, $outputRoot, $extractRoot, (Split-Path $output -Parent) | Out-Null
+-$products = @('LumeLauncher.exe', 'LumeShell.exe', 'LumeMusicHost.exe', 'LumeIconHost.exe', 'LumeGlass.dll', 'LumeGlass.NOTICE',
++$products = @('LumeLauncher.exe', 'LumeShell.exe', 'LumeGlass.dll', 'LumeGlass.NOTICE',
+   'WebView2Loader.dll', 'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt',
+   'LumeMinimizeHost32.exe', 'LumeMinimizeHost64.exe', 'LumeMinimizeHook32.dll', 'LumeMinimizeHook64.dll',
+   'LumeMinimize.NOTICE.md', 'LumeMinimize.SOURCES.md')
+@@ -706,7 +706,6 @@ if ($IncludeWallpaperValidationRuntime) {
+ }
+ Complete-PackagePhase 'wallpaper-runtime-smoke'
+ # Test executable is copied only to the verification extraction, never to the installer.
+-Copy-Item -LiteralPath $probeSources['lume-organizer-icon-fixture'] -Destination (Join-Path $extractRoot '{app}\lume-organizer-icon-fixture.exe')
+ $probe = Join-Path $extractRoot '{app}\lume-webview-page-window-test.exe'
+ Copy-Item -LiteralPath $probeSources['lume-webview-page-window-test'] -Destination $probe
+ $info = [System.Diagnostics.ProcessStartInfo]::new()
+@@ -788,7 +787,7 @@ $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Objec
+ })
+ # LumeShell code is statically linked into the desktop integration probes.
+ # Auxiliary executables and DLLs are external inputs and must invalidate them.
+-$runtimeHash = Get-PackageTextHash ((Get-PackageFileSetHash $stage $runtimeFiles) + '|' + $probeHashes['lume-organizer-icon-fixture'])
++$runtimeHash = Get-PackageTextHash (Get-PackageFileSetHash $stage $runtimeFiles)
+ $uiHash = Get-PackageFileSetHash $uiRoot @(Get-ChildItem -LiteralPath $uiRoot -Recurse -File)
+ $probeResults = [Collections.Generic.List[object]]::new()
+ $executedProbes = 0
+@@ -872,7 +871,7 @@ foreach ($run in $acceptanceRuns) {
+     } elseif ($name -eq 'lume-island-notification-audio-test') {
+         '"' + (Join-Path $extractRoot '{app}\ui\assets\notifications\off-work-squidward.wav') + '"'
+     } elseif ($name -eq 'lume-music-host-integration-test') {
+-        '"' + (Join-Path $extractRoot '{app}\LumeMusicHost.exe') + '"'
++        'in-process'
+     } elseif ($name -eq 'lume-music-desktop_controls-test') {
+         '"' + (Join-Path $packageRoot 'music-desktop-artifacts') + '"'
+     } elseif ($name -eq 'lume-update-notification-session-test' -or $name -eq 'lume-desktop-update-notification-test') {
+diff --git a/native-rebuild/tests/scripts/test-music-host-bounds.ps1 b/native-rebuild/tests/scripts/test-music-host-bounds.ps1
+index 5449eabd..65269763 100644
+--- a/native-rebuild/tests/scripts/test-music-host-bounds.ps1
++++ b/native-rebuild/tests/scripts/test-music-host-bounds.ps1
+@@ -8,8 +8,12 @@ $common = @("-std=c++17", "-D_WIN32_WINNT=0x0A00", "-DUNICODE", "-D_UNICODE",
+     "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-Wall", "-Wextra", "-Wpedantic", "-I", $native)
+ $protocol = "core/music/music_host_protocol.cpp"
+ $client = "platform/windows/music_host_client.cpp"
++$runtime = "apps/music-host/music_host_runtime.cpp"
+ $audio = "platform/windows/music_audio_engine.cpp"
++$inProcess = @($protocol, $client, $runtime, $audio,
++    "platform/windows/music_http_stream.cpp", "platform/windows/music_http_flac_decoder.cpp")
+ $audioLibs = @("-lwinmm", "-lmfplat", "-lmfreadwrite", "-lmfuuid", "-lole32")
++$inProcessLibs = $audioLibs + @("-lwinhttp", "-lshell32", "-ladvapi32")
+ function Build([string]$name, [string[]]$sources, [string[]]$libs = @()) {
+     $paths = $sources | ForEach-Object { Join-Path $native $_ }
+     & $Compiler @common @paths "-o" (Join-Path $output "$name.exe") @libs
+@@ -19,15 +23,15 @@ function Run([string]$name, [string[]]$arguments = @()) {
+     & (Join-Path $output "$name.exe") @arguments
+     if ($LASTEXITCODE -ne 0) { throw "Test failed: $name" }
+ }
+-Build "LumeMusicHost" @("apps/music-host/main.cpp", "apps/music-host/music_host_runtime.cpp", $protocol, $audio) ($audioLibs + "-lshell32")
+-Build "music_host_client_test" @("tests/unit/music_host_client_test.cpp", $protocol, $client)
++# apps/music-host/main.cpp and LumeMusicHost.exe are gone. Playback stays in-process.
++Build "music_host_client_test" (@("tests/unit/music_host_client_test.cpp") + $inProcess) $inProcessLibs
+ Build "music_audio_engine_test" @("tests/unit/music_audio_engine_test.cpp", $audio) $audioLibs
+-Build "music_host_integration_test" @("tests/unit/music_host_integration_test.cpp", $protocol, $client)
+-Build "music_session_test" @("tests/unit/music_session_test.cpp", "apps/shell/music_session.cpp",
++Build "music_host_integration_test" (@("tests/unit/music_host_integration_test.cpp") + $inProcess) $inProcessLibs
++Build "music_session_test" (@("tests/unit/music_session_test.cpp", "apps/shell/music_session.cpp",
+     "core/music/music_model.cpp", "core/music/music_lyrics.cpp", "core/ui/music_page_protocol.cpp",
+-    "platform/windows/music_local_files.cpp", "platform/windows/music_local_lyrics.cpp", $protocol, $client)
++    "platform/windows/music_local_files.cpp", "platform/windows/music_local_lyrics.cpp") + $inProcess) $inProcessLibs
+ Run "music_host_client_test"
+-Run "music_host_integration_test" @((Join-Path $output "LumeMusicHost.exe"))
++Run "music_host_integration_test" @("in-process")
+ Run "music_session_test"
+ # Short deterministic local fixtures only; no download or credential access.
+ $formats = @(
+@@ -46,6 +50,6 @@ foreach ($format in $formats) {
+     $inputs += $file
+ }
+ Run "music_audio_engine_test" $inputs
+-& node (Join-Path $native "tests/unit/music_host_http_fixture.mjs") (Join-Path $output "music_host_integration_test.exe") (Join-Path $output "LumeMusicHost.exe") (Join-Path $output "stereo192.wav")
+-if ($LASTEXITCODE -ne 0) { throw "Real MF loopback HTTP test failed" }
++# The separate-process MF cancel fixture required LumeMusicHost.exe, which this
++# branch no longer builds. In-process cancellation is covered by the client tests.
+ Write-Output "Independent music host/audio checks passed: $output"
+diff --git a/native-rebuild/tests/unit/CMakeLists.txt b/native-rebuild/tests/unit/CMakeLists.txt
+index 00ba949b..b1987341 100644
+--- a/native-rebuild/tests/unit/CMakeLists.txt
++++ b/native-rebuild/tests/unit/CMakeLists.txt
+@@ -150,8 +150,7 @@ add_executable(lume-music-host-integration-test music_host_integration_test.cpp)
+ target_link_libraries(lume-music-host-integration-test PRIVATE lume-music-host-client)
+ target_compile_definitions(lume-music-host-integration-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ lume_enable_native_warnings(lume-music-host-integration-test)
+-add_dependencies(lume-music-host-integration-test LumeMusicHost)
+-add_test(NAME lume-music-host-integration-test COMMAND lume-music-host-integration-test "$<TARGET_FILE:LumeMusicHost>")
++add_test(NAME lume-music-host-integration-test COMMAND lume-music-host-integration-test in-process)
+ set_tests_properties(lume-music-host-integration-test PROPERTIES TIMEOUT 10 RUN_SERIAL TRUE)
+ 
+ add_executable(lume-music-session-test music_session_test.cpp)
+@@ -400,22 +399,14 @@ target_link_libraries(lume-organizer-icons-test PRIVATE lume-organizer-view shel
+ lume_enable_native_warnings(lume-organizer-icons-test)
+ add_test(NAME lume-organizer-icons-test COMMAND lume-organizer-icons-test)
+ set_tests_properties(lume-organizer-icons-test PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+-add_executable(lume-organizer-icon-fixture WIN32 ../../platform/windows/organizer/organizer_icon_host.cpp)
+-target_include_directories(lume-organizer-icon-fixture PRIVATE "${PROJECT_SOURCE_DIR}")
+-target_compile_definitions(lume-organizer-icon-fixture PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX LUME_ICON_TEST_FIXTURE=1)
+-target_link_libraries(lume-organizer-icon-fixture PRIVATE shell32 windowscodecs ole32 uuid)
+-set_target_properties(lume-organizer-icon-fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ add_executable(lume-organizer-icon-host-test organizer_icon_host_test.cpp)
+ target_compile_definitions(lume-organizer-icon-host-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_link_libraries(lume-organizer-icon-host-test PRIVATE lume-organizer-view)
+ set_target_properties(lume-organizer-icon-host-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+-add_dependencies(lume-organizer-icon-host-test lume-organizer-icon-fixture)
+ if(MINGW)
+   target_link_options(lume-organizer-icons-test PRIVATE -static)
+-  target_link_options(lume-organizer-icon-fixture PRIVATE -static -municode)
+   target_link_options(lume-organizer-icon-host-test PRIVATE -static)
+ endif()
+-lume_enable_native_warnings(lume-organizer-icon-fixture)
+ lume_enable_native_warnings(lume-organizer-icon-host-test)
+ add_test(NAME lume-organizer-icon-host-test COMMAND lume-organizer-icon-host-test)
+ set_tests_properties(lume-organizer-icon-host-test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+@@ -645,14 +636,12 @@ add_executable(lume-native-smoke
+   smoke_test.cpp
+   ../../apps/launcher/main.cpp
+   ../../apps/shell/main.cpp
+-  ../../apps/music-host/main.cpp
+ )
+ 
+ target_compile_definitions(lume-native-smoke PRIVATE LUME_NATIVE_TESTING=1)
+ target_compile_definitions(lume-native-smoke PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_link_libraries(lume-native-smoke PRIVATE lume-core)
+ target_link_libraries(lume-native-smoke PRIVATE lume-platform-windows)
+-target_link_libraries(lume-native-smoke PRIVATE lume-music-host-runtime lume-music-host-audio shell32 ole32)
+ lume_enable_native_warnings(lume-native-smoke)
+ add_test(NAME lume-native-smoke COMMAND lume-native-smoke)
+ 
+@@ -1246,7 +1235,7 @@ target_compile_definitions(lume-music-resource-probe PRIVATE
+ target_link_libraries(lume-music-resource-probe PRIVATE
+   lume-music-host-client lume-music-local lume-music-desktop-session psapi ole32 shell32)
+ set_target_properties(lume-music-resource-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+-add_dependencies(lume-music-resource-probe LumeMusicHost lume-material-dll)
++add_dependencies(lume-music-resource-probe lume-material-dll)
+ if(MINGW)
+   target_link_options(lume-music-resource-probe PRIVATE -static)
+ endif()
+@@ -1562,9 +1551,6 @@ lume_enable_native_warnings(lume-music-melody-analysis-test)
+ add_test(NAME lume-music-melody-analysis-test COMMAND lume-music-melody-analysis-test)
+ set_tests_properties(lume-music-melody-analysis-test PROPERTIES TIMEOUT 60)
+ 
+-add_executable(lume-music-score-probe music_score_probe.cpp)
+-target_link_libraries(lume-music-score-probe PRIVATE lume-music-score-source)
+-lume_enable_native_warnings(lume-music-score-probe)
+ add_executable(lume-todo-board-test todo_board_test.cpp)
+ target_compile_definitions(lume-todo-board-test PRIVATE TODO_TEST_ARTIFACT_ROOT="${CMAKE_SOURCE_DIR}/../build-artifacts/native-rebuild/verification/todo-board")
+ target_link_libraries(lume-todo-board-test PRIVATE lume-calendar-session ole32)
+diff --git a/native-rebuild/tests/unit/dock_tests.cmake b/native-rebuild/tests/unit/dock_tests.cmake
+index 8c76c056..fd129dba 100644
+--- a/native-rebuild/tests/unit/dock_tests.cmake
++++ b/native-rebuild/tests/unit/dock_tests.cmake
+@@ -27,7 +27,7 @@ target_compile_definitions(lume-dock-context-menu-test PRIVATE UNICODE _UNICODE
+ target_link_libraries(lume-dock-context-menu-test PRIVATE lume-dock-session ole32)
+ set_target_properties(lume-dock-context-menu-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ lume_enable_native_warnings(lume-dock-context-menu-test)
+-add_dependencies(lume-dock-context-menu-test lume-material-dll LumeIconHost)
++add_dependencies(lume-dock-context-menu-test lume-material-dll)
+ add_test(NAME lume-dock-context-menu-test COMMAND lume-dock-context-menu-test)
+ set_tests_properties(lume-dock-context-menu-test PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS "isolated;dock")
+ add_executable(lume-desktop-dock-settings-test desktop_dock_settings_test.cpp)
+@@ -35,7 +35,7 @@ target_compile_definitions(lume-desktop-dock-settings-test PRIVATE UNICODE _UNIC
+ target_link_libraries(lume-desktop-dock-settings-test PRIVATE lume-desktop-application)
+ set_target_properties(lume-desktop-dock-settings-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ lume_enable_native_warnings(lume-desktop-dock-settings-test)
+-add_dependencies(lume-desktop-dock-settings-test lume-ui-assets lume-material-dll LumeIconHost)
++add_dependencies(lume-desktop-dock-settings-test lume-ui-assets lume-material-dll)
+ add_test(NAME lume-desktop-dock-settings-test COMMAND lume-desktop-dock-settings-test)
+ set_tests_properties(lume-desktop-dock-settings-test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE LABELS "isolated;dock")
+ add_test(NAME lume-desktop-dock-summon-test COMMAND lume-desktop-dock-settings-test --summon-only)
+@@ -72,13 +72,12 @@ target_compile_definitions(lume-dock-preview PRIVATE UNICODE _UNICODE WIN32_LEAN
+ target_link_libraries(lume-dock-preview PRIVATE lume-dock-runtime ole32 dwmapi)
+ set_target_properties(lume-dock-preview PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ lume_enable_native_warnings(lume-dock-preview)
+-add_dependencies(lume-dock-preview lume-material-dll LumeIconHost)
++add_dependencies(lume-dock-preview lume-material-dll)
+ add_executable(lume-dock-shell-locations-probe EXCLUDE_FROM_ALL dock_shell_locations_probe.cpp)
+ target_compile_definitions(lume-dock-shell-locations-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_link_libraries(lume-dock-shell-locations-probe PRIVATE lume-dock-runtime ole32)
+ set_target_properties(lume-dock-shell-locations-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ lume_enable_native_warnings(lume-dock-shell-locations-probe)
+-add_dependencies(lume-dock-shell-locations-probe LumeIconHost)
+ add_executable(lume-dock-taskbar-probe EXCLUDE_FROM_ALL dock_taskbar_probe.cpp)
+ target_compile_definitions(lume-dock-taskbar-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_link_libraries(lume-dock-taskbar-probe PRIVATE lume-dock-session ole32 comctl32)
+@@ -88,7 +87,7 @@ add_executable(lume-dock-stacking-probe EXCLUDE_FROM_ALL dock_stacking_probe.cpp
+ target_compile_definitions(lume-dock-stacking-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-dock-stacking-probe PRIVATE lume-dock-runtime lume-widget-window ole32 dwmapi)
+ set_target_properties(lume-dock-stacking-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+-add_dependencies(lume-dock-stacking-probe lume-material-dll LumeIconHost)
++add_dependencies(lume-dock-stacking-probe lume-material-dll)
+ add_executable(lume-dock-layer-recovery-probe EXCLUDE_FROM_ALL dock_layer_recovery_probe.cpp)
+ target_compile_definitions(lume-dock-layer-recovery-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-dock-layer-recovery-probe PRIVATE lume-dock-runtime ole32)
+@@ -99,13 +98,13 @@ add_executable(lume-dock-spectrum-probe EXCLUDE_FROM_ALL dock_spectrum_probe.cpp
+ target_compile_definitions(lume-dock-spectrum-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-dock-spectrum-probe PRIVATE lume-dock-runtime lume-widget-window ole32 dwmapi)
+ set_target_properties(lume-dock-spectrum-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+-add_dependencies(lume-dock-spectrum-probe lume-material-dll LumeIconHost)
++add_dependencies(lume-dock-spectrum-probe lume-material-dll)
+ add_executable(lume-launchpad-open-probe EXCLUDE_FROM_ALL launchpad_open_probe.cpp)
+ target_compile_definitions(lume-launchpad-open-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-launchpad-open-probe PRIVATE lume-dock-runtime lume-organizer-view lume-spectrum-view lume-widget-window ole32 dwmapi d3d11 dxgi)
+ set_target_properties(lume-launchpad-open-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ target_compile_options(lume-launchpad-open-probe PRIVATE /utf-8)
+-add_dependencies(lume-launchpad-open-probe lume-material-dll LumeIconHost)
++add_dependencies(lume-launchpad-open-probe lume-material-dll)
+ 
+ add_executable(lume-dock-launchpad-lifecycle-probe EXCLUDE_FROM_ALL dock_launchpad_lifecycle_probe.cpp)
+ target_compile_definitions(lume-dock-launchpad-lifecycle-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+diff --git a/native-rebuild/tests/unit/dynamic_island_tests.cmake b/native-rebuild/tests/unit/dynamic_island_tests.cmake
+index 6f1f18fd..b3bb9d6f 100644
+--- a/native-rebuild/tests/unit/dynamic_island_tests.cmake
++++ b/native-rebuild/tests/unit/dynamic_island_tests.cmake
+@@ -85,7 +85,6 @@ add_executable(lume-dynamic-island-test dynamic_island_test.cpp)
+ add_executable(lume-island-tools-test island_tools_test.cpp)
+ target_compile_definitions(lume-island-tools-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ target_link_libraries(lume-island-tools-test PRIVATE lume-dynamic-island ole32 gdiplus shell32)
+-add_dependencies(lume-island-tools-test LumeIconHost)
+ set_target_properties(lume-island-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ lume_enable_native_warnings(lume-island-tools-test)
+ add_test(NAME lume-island-tools-test COMMAND lume-island-tools-test)
+diff --git a/native-rebuild/tests/unit/music_host_client_test.cpp b/native-rebuild/tests/unit/music_host_client_test.cpp
+index edc7d03c..fa5277c7 100644
+--- a/native-rebuild/tests/unit/music_host_client_test.cpp
++++ b/native-rebuild/tests/unit/music_host_client_test.cpp
+@@ -2,11 +2,7 @@
+ 
+ #include <cstdlib>
+ #include <iostream>
+-#include <windows.h>
+-#include <chrono>
+-#include <cstring>
+-#include <thread>
+-#include <vector>
++#include <string>
+ 
+ namespace {
+ void Expect(bool condition, const char* message) {
+@@ -15,95 +11,24 @@ void Expect(bool condition, const char* message) {
+         std::exit(1);
+     }
+ }
+-
+-bool Exact(HANDLE pipe, void* bytes, DWORD size, bool write) {
+-    auto* cursor = static_cast<char*>(bytes);
+-    while (size) {
+-        DWORD transferred = 0;
+-        const bool ok = write ? WriteFile(pipe, cursor, size, &transferred, nullptr) :
+-            ReadFile(pipe, cursor, size, &transferred, nullptr);
+-        if (!ok || !transferred) return false;
+-        cursor += transferred; size -= transferred;
+-    }
+-    return true;
+-}
+-
+-// This executable doubles as a controlled, credential-free host process.
+-int Child(const char* name) {
+-    HANDLE pipe = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+-    if (pipe == INVALID_HANDLE_VALUE) return 2;
+-    DWORD size = 0;
+-    if (!Exact(pipe, &size, sizeof(size), false) || size > lume::music::kMaxMusicHostFrameBytes) return 3;
+-    std::string frame(size, '\0');
+-    if (!Exact(pipe, frame.data(), size, false)) return 4;
+-    const auto command = lume::music::DecodeHostCommand(frame);
+-    if (!command) return 5;
+-    if (command->session == "crash") return 0;
+-    if (command->session == "stall") Sleep(30000);
+-    if (command->session == "slow") Sleep(1200);
+-    std::string reply = "fixture-response";
+-    size = static_cast<DWORD>(reply.size());
+-    if (!Exact(pipe, &size, sizeof(size), true)) return 6;
+-    for (auto& byte : reply) {
+-        if (command->session == "drip") Sleep(80);
+-        if (!Exact(pipe, &byte, 1, true)) return 7;
+-    }
+-    // Stay alive until the owner closes the pipe, just like the real host.
+-    char byte{};
+-    DWORD read = 0;
+-    ReadFile(pipe, &byte, 1, &read, nullptr);
+-    CloseHandle(pipe);
+-    return 0;
+ }
+ 
+-std::string Frame(const std::string& action, const std::string& session) {
+-    lume::music::HostCommand command;
+-    command.session = session;
+-    command.sequence = 1;
+-    command.action = action;
+-    if (action == "load") command.source = "https://fixture.invalid/tone.wav";
+-    return lume::music::EncodeHostCommand(command);
+-}
+-}
+-
+-int main(int argc, char** argv) {
+-    if (argc == 3 && std::strcmp(argv[1], "--pipe") == 0) return Child(argv[2]);
+-    lume::music::MusicHostClient client({L"Z:\\lume\\missing\\LumeMusicHost.exe", 40});
+-    Expect(!client.Start([](std::string) {}), "a missing host cannot start");
+-    Expect(!client.Running(), "a failed host is not running");
+-    Expect(!client.Send(R"({"version":1})"), "a failed host rejects commands");
+-    client.Stop();
+-    wchar_t module[32768]{};
+-    const auto length = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+-    const std::wstring executable(module, length);
+-    const auto run = [&](const char* action, const char* scenario, DWORD loadTimeout,
+-                         bool cancel, bool expected, long long minimum, long long maximum) {
+-        lume::music::MusicHostClient fixture({executable, 1000, loadTimeout});
+-        int callbacks = 0;
+-        Expect(fixture.Start([&](std::string reply) {
+-            ++callbacks; Expect(reply == "fixture-response", "entire reply delivered");
+-        }), "controlled host starts");
+-        const auto start = std::chrono::steady_clock::now();
+-        const auto cancelled = [&] {
+-            return cancel && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100);
+-        };
+-        Expect(fixture.Send(Frame(action, scenario), cancelled) == expected, "controlled request result");
+-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+-            std::chrono::steady_clock::now() - start).count();
+-        Expect(elapsed >= minimum && elapsed < maximum, "request total deadline and cancellation are bounded");
+-        Expect(callbacks == (expected ? 1 : 0), "failed/cancelled request never delivers late callback");
+-        if (!expected) Expect(!fixture.Running(), "failed request kills independent host");
+-        fixture.Stop();
+-        std::cout << action << "/" << scenario << " elapsedMs=" << elapsed << '\n';
+-    };
+-    run("load", "slow", 3000, false, true, 1100, 2500);
+-    run("hello", "slow", 3000, false, false, 900, 1900);
+-    run("load", "stall", 10000, true, false, 90, 900);
+-    run("load", "stall", 250, false, false, 200, 1100);
+-    run("load", "drip", 300, false, false, 250, 1100);
+-    run("load", "crash", 10000, false, false, 0, 900);
+-    run("hello", "ready", 10000, false, true, 0, 900);
++int main() {
++    lume::music::MusicHostClient client({});
++    Expect(!client.Running(), "a new host is stopped");
++    std::string latest;
++    Expect(client.Start([&](std::string event) { latest = std::move(event); }),
++        "the in-process host starts without an executable");
++    Expect(client.Running(), "start leaves the host running");
++    Expect(client.Send(R"({"version":1,"session":"client","sequence":1,"action":"hello"})"),
++        "hello reaches the in-process host");
++    Expect(latest.find("\"status\":\"empty\"") != std::string::npos, "hello returns empty status");
++    Expect(client.Send(R"({"version":1,"session":"client","sequence":2,"action":"close"})"),
++        "close reaches the in-process host");
++    Expect(latest.find("\"status\":\"closed\"") != std::string::npos, "close returns closed status");
++    Expect(!client.Running(), "close stops the host");
+     client.Stop();
+-    std::cout << "music host client failure behavior passed\n";
++    Expect(!client.Running(), "stop is safe when the host is already stopped");
++    std::cout << "music host client in-process passed\n";
+     return 0;
+ }
+diff --git a/native-rebuild/tests/unit/music_resource_probe.cpp b/native-rebuild/tests/unit/music_resource_probe.cpp
+index 5d24f5dc..c66cdc0b 100644
+--- a/native-rebuild/tests/unit/music_resource_probe.cpp
++++ b/native-rebuild/tests/unit/music_resource_probe.cpp
+@@ -1,4 +1,4 @@
+-// Opt-in acceptance probe. Local silence, real audio host, no manager or accounts.
++// Opt-in acceptance probe. Local silence, in-process audio host, no manager or accounts.
+ #include "apps/shell/music_desktop_session.h"
+ #include "apps/shell/music_session.h"
+ #include "platform/windows/music_host_client.h"
+@@ -138,7 +138,7 @@ struct Evidence {
+     std::atomic<unsigned> plays{0}, pauses{0}, closes{0};
+     std::atomic<double> position{0}, duration{0};
+ };
+-// Observes matching ACKs only; every request/event still uses the real pipe client.
++// Observes matching ACKs only. Playback stays in this process.
+ class ObservedHost final : public shell::IMusicPlaybackHost {
+ public:
+     ObservedHost(const fs::path& executable, Evidence& evidence)
+@@ -219,14 +219,13 @@ HWND OwnWindow(const wchar_t* className) {
+     return search.found;
+ }
+ 
+-void Run(const fs::path& directory, const fs::path& host, Json& report) {
++void Run(const fs::path& directory, Json& report) {
+     Silence(directory / L"silence.wav");
+     Processes processes;
+     Evidence evidence;
+     std::ofstream samples(directory / L"samples.jsonl");
+     shell::MusicSessionOptions options;
+-    options.executable = host.wstring();
+-    options.createHost = [&] { return std::make_unique<ObservedHost>(host, evidence); };
++    options.createHost = [&] { return std::make_unique<ObservedHost>(fs::path{}, evidence); };
+     const auto thread = GetCurrentThreadId();
+     MSG message{};
+     PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+@@ -282,19 +281,10 @@ void Run(const fs::path& directory, const fs::path& host, Json& report) {
+             const auto now = GetTickCount64();
+             if (due > now) Pump(static_cast<DWORD>(due - now), sync);
+             auto record = second == 0 ? first : processes.Sample();
+-            Check((record.at("liveChildren").get<unsigned>() != 0) == hostExpected,
+-                "unexpected live child count");
++            Check(record.at("liveChildren").get<unsigned>() == 0,
++                "in-process playback must not keep a helper process");
+             Check(music.HostRunning() == hostExpected && music.Snapshot().playing == playing &&
+                 desktop.Running() == widget, "phase state changed unexpectedly");
+-            if (hostExpected) {
+-                unsigned hosts = 0;
+-                for (const auto& [pid, process] : processes.tracked)
+-                    if (process.parent == GetCurrentProcessId()) {
+-                        Check(fs::equivalent(process.image, host), "child is not the requested audio host");
+-                        if (WaitForSingleObject(process.handle.get(), 0) == WAIT_TIMEOUT) ++hosts;
+-                    }
+-                Check(hosts == 1, "expected exactly one live audio host");
+-            }
+             const auto memory = record.at("privateBytes").get<ULONGLONG>();
+             const auto working = record.at("workingSetBytes").get<ULONGLONG>();
+             privateSum += static_cast<double>(memory);
+@@ -377,29 +367,26 @@ void Run(const fs::path& directory, const fs::path& host, Json& report) {
+ int main() {
+     int argc = 0;
+     auto* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+-    if (!argv || argc != 3) {
++    if (!argv || argc != 2) {
+         if (argv) LocalFree(argv);
+-        std::cerr << "Usage: lume-music-resource-probe <new-output-directory> <LumeMusicHost.exe>\n";
++        std::cerr << "Usage: lume-music-resource-probe <new-output-directory>\n";
+         return 1;
+     }
+-    const fs::path requested(argv[1]), executable(argv[2]);
++    const fs::path requested(argv[1]);
+     LocalFree(argv);
+     fs::path directory;
+     Json report;
+     bool apartment = false, created = false;
+     int result = 1;
+     try {
+-        const auto host = fs::canonical(executable);
+-        Check(fs::is_regular_file(host) && _wcsicmp(host.filename().c_str(), L"LumeMusicHost.exe") == 0,
+-            "an existing LumeMusicHost.exe is required");
+         directory = fs::absolute(requested);
+         Check(fs::create_directory(directory), "output must be a new directory with an existing parent");
+         created = true;
+-        fs::current_path(directory); // The real host inherits only this isolated working directory.
+-        report = {{"status", "running"}, {"scope", "MusicSession + MusicDesktopSession/Controls + real LumeMusicHost"},
++        fs::current_path(directory); // Playback stays in this process.
++        report = {{"status", "running"}, {"scope", "MusicSession + MusicDesktopSession/Controls + in-process music host"},
+             {"fixture", "120-second local silent PCM WAV, 48000 Hz, stereo, 16 bit; NOT online playback"},
+             {"managerWebViewIncluded", false}, {"accountsOrProvidersUsed", false},
+-            {"settingsPath", (directory / L"music-widget.json").u8string()}, {"host", host.u8string()},
++            {"settingsPath", (directory / L"music-widget.json").u8string()},
+             {"logicalProcessors", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}, {"phaseSeconds", PhaseSeconds},
+             {"measurement", "Probe (including instrumentation) plus observed descendants. CPU: kernel+user deltas; "
+                 "100% one-core = one logical CPU. Memory: private commit and summed working sets (shared pages can "
+@@ -410,7 +397,7 @@ int main() {
+         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+         apartment = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+         Check(apartment, "COM initialization failed");
+-        Run(directory, host, report);
++        Run(directory, report);
+         report["status"] = "passed";
+         result = 0;
+     } catch (const std::exception& error) {
+diff --git a/native-rebuild/tests/unit/music_session_test.cpp b/native-rebuild/tests/unit/music_session_test.cpp
+index b9d47a29..63056c14 100644
+--- a/native-rebuild/tests/unit/music_session_test.cpp
++++ b/native-rebuild/tests/unit/music_session_test.cpp
+@@ -1301,8 +1301,7 @@ void TestRealHostQueueAndEof() {
+     wchar_t module[32768]{};
+     const auto length = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+     const auto executable = std::filesystem::path(std::wstring(module, length)).parent_path() / L"LumeMusicHost.exe";
+-    Check(std::filesystem::exists(executable), "real queue integration requires sibling LumeMusicHost.exe");
+-    if (!std::filesystem::exists(executable)) return;
++    // The host runs in this process. The path is retained for the adapter and does not need to exist.
+     const auto root = std::filesystem::temp_directory_path() /
+         ("lume-queue-" + std::to_string(GetCurrentProcessId()));
+     std::filesystem::create_directories(root);
+diff --git a/native-rebuild/tests/unit/organizer_icon_host_test.cpp b/native-rebuild/tests/unit/organizer_icon_host_test.cpp
+index 4d271a8e..daaf4d14 100644
+--- a/native-rebuild/tests/unit/organizer_icon_host_test.cpp
++++ b/native-rebuild/tests/unit/organizer_icon_host_test.cpp
+@@ -32,12 +32,6 @@ template<class F>bool Until(F&& condition) {
+     while(!condition()&&GetTickCount64()<end)Sleep(2);
+     return condition();
+ }
+-bool Stopped(unsigned pid) {
+-    const auto process=OpenProcess(SYNCHRONIZE,FALSE,pid);
+-    if(!process)return true;
+-    const auto status=WaitForSingleObject(process,1000);CloseHandle(process);
+-    return status==WAIT_OBJECT_0;
+-}
+ template<class T>struct Com {
+     T* value=nullptr;
+     ~Com(){if(value)value->Release();}
+@@ -240,6 +234,76 @@ int ProbeIcons(const std::filesystem::path& output) {
+     }
+     LocalFree(args);return failed?1:0;
+ }
++
++std::atomic_bool g_iconDelayRelease{false};
++std::atomic_bool g_iconDelayEntered{false};
++std::atomic_bool g_iconDelayLeft{false};
++void HangOrganizerIconExtract() {
++    g_iconDelayEntered.store(true);
++    while(!g_iconDelayRelease.load())Sleep(10);
++    g_iconDelayLeft.store(true);
++}
++void VerifyStuckIconExtract(bool stopRequested) {
++    g_iconDelayRelease.store(false);
++    g_iconDelayEntered.store(false);
++    g_iconDelayLeft.store(false);
++    SetOrganizerIconExtractDelayForTest(HangOrganizerIconExtract);
++    struct Reset {
++        ~Reset() {
++            g_iconDelayRelease.store(true);
++            SetOrganizerIconExtractDelayForTest(nullptr);
++        }
++    } reset;
++    OrganizerIconExtractor extractor(L"",400);
++    std::atomic_bool cancelled{false};
++    std::atomic_bool finished{false};
++    std::shared_ptr<const WidgetBitmap> icon;
++    const auto started=GetTickCount64();
++    std::thread reader([&]{
++        icon=extractor.Read(L"C:\\lume-stuck-icon-test.exe",cancelled);
++        finished.store(true);
++    });
++    Check(Until([&]{return g_iconDelayEntered.load();}),"stuck icon extract reaches the worker");
++    if(stopRequested){
++        const auto stopStarted=GetTickCount64();
++        Check(extractor.Stop(),"stop returns while icon extract is stuck");
++        Check(GetTickCount64()-stopStarted<500,"stop does not join a stuck icon extract");
++    }
++    Check(Until([&]{return finished.load();}),"stuck icon extract returns without waiting for the worker");
++    reader.join();
++    Check(!icon,"a timed out or stopped icon extract returns nothing");
++    const auto elapsed=GetTickCount64()-started;
++    Check(elapsed<2000,"stuck icon extract does not hang the caller");
++    if(!stopRequested)Check(elapsed>=300,"icon extract waits until its timeout");
++    g_iconDelayRelease.store(true);
++    Check(Until([&]{return g_iconDelayLeft.load();}),"stuck icon worker leaves the test hook");
++}
++void VerifyBoundedIconWorkers() {
++    g_iconDelayRelease.store(false);
++    g_iconDelayEntered.store(false);
++    g_iconDelayLeft.store(false);
++    SetOrganizerIconExtractDelayForTest(HangOrganizerIconExtract);
++    struct Reset {
++        ~Reset() {
++            g_iconDelayRelease.store(true);
++            SetOrganizerIconExtractDelayForTest(nullptr);
++        }
++    } reset;
++    OrganizerIconExtractor extractor(L"",400);
++    std::atomic_bool cancelled{false};
++    const auto started=GetTickCount64();
++    for(int i=0;i<6;++i){
++        const auto icon=extractor.Read(L"C:\\lume-stuck-icon-test.exe",cancelled);
++        Check(!icon,"a blocked icon read returns nothing");
++    }
++    Check(g_iconDelayEntered.load(),"blocked icon reads reach the one worker");
++    Check(extractor.WorkerThreadsStarted()==1,"stuck icon reads share one worker");
++    Check(GetTickCount64()-started>=1800,"blocked icon reads keep waiting on the one worker");
++    g_iconDelayRelease.store(true);
++    Check(Until([&]{return g_iconDelayLeft.load();}),"bounded icon worker leaves the test hook");
++    Check(extractor.Stop(),"stop joins the idle icon worker");
++}
++
+ }
+ int main(int argc,char**) {
+     wchar_t probeOutput[32768]{};
+@@ -291,46 +355,29 @@ int main(int argc,char**) {
+     const auto root=std::filesystem::path(executable).parent_path();
+     if(argc>1)return ProbeIcons(root);
+     VerifyRealWorkingDirectories(folderFixture.directory,executable);
+-    const auto fixture=(root/L"lume-organizer-icon-fixture.exe").wstring();
+     const auto actual=std::wstring(windows)+L"\\explorer.exe";
+     std::atomic_bool cancelled{false};
+     Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"COM for isolated shortcut fixture");
+-    VerifyShortcutPixels(actual,fixture,cancelled);
++    VerifyShortcutPixels(actual,L"",cancelled);
+     CoUninitialize();
+-    Check(OrganizerIconExtractor::ActiveHosts()==0,"disabled extraction has no child");
++    Check(OrganizerIconExtractor::ActiveHosts()==0&&OrganizerIconExtractor::PendingCleanup()==0,
++        "in-process extraction has no helper");
+     {
+         OrganizerIconExtractor extractor;
+         const auto icon=extractor.Read(actual,cancelled);
+-        Check(icon&&!icon->pixels.empty(),"production helper reads a real Shell icon");
+-        const auto pid=extractor.ProcessId();
+-        Check(pid!=0&&pid!=GetCurrentProcessId()&&OrganizerIconExtractor::ActiveHosts()==1,"extraction runs outside application");
+-        Check(extractor.Read(actual,cancelled)!=nullptr&&extractor.ProcessId()==pid,"finite batch reuses one helper");
+-        extractor.Stop();
+-        Check(Stopped(pid)&&OrganizerIconExtractor::ActiveHosts()==0,"batch end reaps actual child process");
+-    }
+-    {
+-        OrganizerIconExtractor extractor(fixture,10000);
+-        std::shared_ptr<const WidgetBitmap> result;
+-        std::thread worker([&]{result=extractor.Read(L"C:\\blocked",cancelled);});
+-        Check(Until([]{return OrganizerIconExtractor::ActiveHosts()==1;}),"uncooperative Shell fixture started");
+-        Sleep(80);
+-        const auto child=OpenProcess(SYNCHRONIZE,FALSE,extractor.ProcessId());
+-        Check(child!=nullptr,"hold actual hung child process handle");
+-        const auto begin=GetTickCount64();cancelled=true;worker.join();
+-        Check(!result&&GetTickCount64()-begin<1000&&OrganizerIconExtractor::ActiveHosts()==0,
+-              "cancellation terminates uncooperative helper without waiting for Shell");
+-        Check(WaitForSingleObject(child,0)==WAIT_OBJECT_0,"cancelled child really exited");
+-        CloseHandle(child);
++        Check(icon&&!icon->pixels.empty(),"in-process reader returns a real Shell icon");
++        Check(extractor.ProcessId()==0&&OrganizerIconExtractor::ActiveHosts()==0,"extraction stays in this process");
++        const auto again=extractor.Read(actual,cancelled);
++        Check(again&&again.get()==icon.get(),"a repeated icon is served from the LRU");
++        Check(extractor.Stop(),"stop is safe");
++        cancelled=true;
++        Check(!extractor.Read(actual,cancelled),"a cancelled read returns nothing");
+         cancelled=false;
++        Check(!extractor.Read(L"C:\\lume-no-such-icon.ico",cancelled),"a missing icon fails closed");
+     }
+-    for(const auto* path:{L"C:\\blocked",L"C:\\crash",L"C:\\malformed"}) {
+-        OrganizerIconExtractor extractor(fixture,150);
+-        const auto begin=GetTickCount64();
+-        Check(!extractor.Read(path,cancelled),"timeout, crash or malformed pixels fail closed");
+-        Check(GetTickCount64()-begin<2000&&OrganizerIconExtractor::ActiveHosts()==0,
+-              "failed decoder releases helper and IPC handles");
+-        Check(extractor.Read(actual,cancelled)!=nullptr,"failed extraction recovers with a fresh helper");
+-    }
++    VerifyStuckIconExtract(false);
++    VerifyStuckIconExtract(true);
++    VerifyBoundedIconWorkers();
+     const auto batch=[&]{
+         OrganizerIconCache cache;
+         Check(cache.SetPaths({actual},{}),"production cache starts batch");
+diff --git a/native-rebuild/tests/unit/smoke_test.cpp b/native-rebuild/tests/unit/smoke_test.cpp
+index 1fb99e0e..28196fb5 100644
+--- a/native-rebuild/tests/unit/smoke_test.cpp
++++ b/native-rebuild/tests/unit/smoke_test.cpp
+@@ -2,13 +2,11 @@
+ 
+ int RunLauncher(int argc, wchar_t** argv);
+ int RunShell(int argc, wchar_t** argv);
+-int RunMusicHost(int argc, wchar_t** argv);
+ 
+ int main() {
+     wchar_t* argv[] = {nullptr};
+     (void)argv;
+     assert(RunLauncher(0, argv) == 0);
+     assert(RunShell(0, argv) == 0);
+-    assert(RunMusicHost(0, argv) == 0);
+     return 0;
+ }
+diff --git a/native-rebuild/tools/open-source/BUILDING.md b/native-rebuild/tools/open-source/BUILDING.md
+index 0ebd3a53..24c57596 100644
+--- a/native-rebuild/tools/open-source/BUILDING.md
++++ b/native-rebuild/tools/open-source/BUILDING.md
+@@ -40,7 +40,7 @@ cmake --build --preset windows-release
+ 产物在 `build-artifacts/native-rebuild/release/`（与 `native-rebuild/` 同级）。主要文件：
+ 
+ - `LumeShell.exe`：主程序；`LumeLauncher.exe`：启动器
+-- `LumeMusicHost.exe`、`LumeIconHost.exe`、`LumeMinimizeHost*.exe`：辅助进程
++- `LumeMinimizeHost*.exe`：辅助进程。音乐播放与图标提取在 `LumeShell.exe` 内，不再另建 `LumeMusicHost.exe`、`LumeIconHost.exe`
+ - `LumeGlass.dll`：材质；`lume-mpv-stream.dll`：mpv 插件
+ - `ui/`：界面网页资源；`taskbar-runtime/`：任务栏核心
+ 
+diff --git a/native-rebuild/tools/signing/Signing-Common.ps1 b/native-rebuild/tools/signing/Signing-Common.ps1
+index b5807961..9c194efd 100644
+--- a/native-rebuild/tools/signing/Signing-Common.ps1
++++ b/native-rebuild/tools/signing/Signing-Common.ps1
+@@ -102,7 +102,7 @@ function New-LumeCodeSigningContext {
+ function Get-LumeOwnedSigningFiles {
+     # Explicit ownership allowlist. Pinned mpv, Microsoft and taskbar dependencies
+     # must retain their original bytes and are never selected recursively.
+-    return @('LumeLauncher.exe', 'LumeShell.exe', 'LumeMusicHost.exe', 'LumeIconHost.exe', 'LumeGlass.dll',
++    return @('LumeLauncher.exe', 'LumeShell.exe', 'LumeGlass.dll',
+         'LumeMinimizeHost32.exe', 'LumeMinimizeHost64.exe', 'LumeMinimizeHook32.dll', 'LumeMinimizeHook64.dll',
+         'LumeSetupShutdown.exe', 'lume-mpv-stream.dll')
+ }

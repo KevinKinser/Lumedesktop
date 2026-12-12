@@ -1,0 +1,89 @@
+diff --git a/native-rebuild/platform/windows/ui_integrity.cpp b/native-rebuild/platform/windows/ui_integrity.cpp
+index 490c0405..4610954b 100644
+--- a/native-rebuild/platform/windows/ui_integrity.cpp
++++ b/native-rebuild/platform/windows/ui_integrity.cpp
+@@ -109,6 +109,18 @@ bool CopyVerified(const fs::path& source,const fs::path& cache,const UiIntegrity
+     return Matches(cache,entry);
+ }
+ }
++bool SeedUiCache(const fs::path& ui,const fs::path& cache,const std::vector<UiIntegrityEntry>& entries){
++    if(entries.empty()||cache.empty())return false;
++    if(std::all_of(entries.begin(),entries.end(),[&](const auto& entry){return Matches(cache,entry);}))return true;
++    if(!Directory(cache,true))return false;
++    for(const auto& entry:entries){
++        if(Matches(cache,entry))continue;
++        // Seeding from a damaged tree would poison the mirror: every source
++        // file is checked against the compiled digest before it is copied.
++        if(!Matches(ui,entry)||!CopyVerified(ui,cache,entry))return false;
++    }
++    return true;
++}
+ const std::vector<UiIntegrityEntry>& BuiltUiManifest(){return UiIntegrityEntries;}
+ const char* BuiltUiIdentity(){return UiIntegrityId;}
+ UiIntegrityResult PrepareUiDirectory(const fs::path& ui,const fs::path& backup,const fs::path& cache,
+diff --git a/native-rebuild/platform/windows/ui_integrity.h b/native-rebuild/platform/windows/ui_integrity.h
+index e5fc1142..b0952131 100644
+--- a/native-rebuild/platform/windows/ui_integrity.h
++++ b/native-rebuild/platform/windows/ui_integrity.h
+@@ -19,6 +19,11 @@ struct UiIntegrityResult {
+ // Expected digests are compiled into this executable, independent of loose files.
+ const std::vector<UiIntegrityEntry>& BuiltUiManifest();
+ const char* BuiltUiIdentity();
++// Copies a healthy installation into the per-user mirror so that cleaning
++// tools removing the installation's ui and ui-recovery folders still leave
++// a verified source behind. Mirrors that already match are left alone.
++bool SeedUiCache(const std::filesystem::path& ui,const std::filesystem::path& cache,
++    const std::vector<UiIntegrityEntry>& entries);
+ // A damaged installation uses its verified backup, or a verified per-user mirror.
+ // No user settings,
+ // running processes or administrator-owned installation files are changed.
+diff --git a/native-rebuild/platform/windows/webview_page_window.cpp b/native-rebuild/platform/windows/webview_page_window.cpp
+index 9b01ae0a..b5d45945 100644
+--- a/native-rebuild/platform/windows/webview_page_window.cpp
++++ b/native-rebuild/platform/windows/webview_page_window.cpp
+@@ -686,6 +686,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
+         const auto integrity=integrityTask->result;integrityTask.reset();KillTimer(hwnd,kIntegrityPoll);
+         const auto directory=ExecutableDirectory();
+         const auto profile=ProfileDirectory(verification);
++        const auto cache=profile.empty()?std::filesystem::path{}:profile.parent_path()/L"UiRecovery"/BuiltUiIdentity();
+         if(integrity.directory.empty()){
+             if(verification)std::cerr<<"UI integrity failed: "<<std::filesystem::path(integrity.failedFile).u8string()
+                 <<" damaged="<<integrity.damaged<<'\n';
+@@ -697,6 +698,18 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
+         Startup(integrity.recovered?"ui-recovered":"ui-verified");
+         diag::Log("webview-startup",std::string(integrity.recovered?"ui-recovered":"ui-verified")+
+             " files="+std::to_string(BuiltUiManifest().size())+" damaged="+std::to_string(integrity.damaged));
++        // A healthy tree seeds the private mirror, so a cleaner removing both
++        // ui and ui-recovery still leaves a verified source to start from.
++        // The copy runs in the background and never delays the first paint.
++        if(!integrity.recovered&&!cache.empty()){
++            static std::once_flag seedOnce;
++            std::call_once(seedOnce,[directory,cache]{
++                std::thread([directory,cache]{
++                    if(!SeedUiCache(directory/L"ui",cache,BuiltUiManifest()))
++                        diag::Log("webview-startup","ui-mirror-seed-failed");
++                }).detach();
++            });
++        }
+         loader = LoadLibraryExW((directory / L"WebView2Loader.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+         if (!loader) { Fail(L"无法加载 WebView2Loader.dll", HRESULT_FROM_WIN32(GetLastError())); return; }
+         using CreateEnvironment = HRESULT(STDAPICALLTYPE*)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+diff --git a/native-rebuild/tests/unit/ui_integrity_test.cpp b/native-rebuild/tests/unit/ui_integrity_test.cpp
+index b1f4a85d..4c801e6b 100644
+--- a/native-rebuild/tests/unit/ui_integrity_test.cpp
++++ b/native-rebuild/tests/unit/ui_integrity_test.cpp
+@@ -54,5 +54,14 @@ int main(){
+     auto invalid=entries;invalid[0].relative=L"../settings.json";
+     Check(PrepareUiDirectory(ui,backup,root/L"escape-cache",invalid).directory.empty()&&!fs::exists(root/L"settings.json"),"manifest paths cannot escape the dedicated UI tree");
+     Check(PrepareUiDirectory(ui,backup,{},entries).directory.empty(),"failed cache availability does not launch unverified scripts");
++    const auto seeded=root/L"seeded-cache";
++    Check(SeedUiCache(built/L"ui",seeded,entries),"a healthy installation seeds the per-user mirror");
++    Check(PrepareUiDirectory(seeded,{}, {},entries).directory==seeded,"the seeded mirror matches the compiled digests");
++    Check(!SeedUiCache(root/L"empty-ui",root/L"seed-from-empty",entries),"an empty tree never seeds the mirror");
++    const auto wiped=root/L"wiped",wipedBackup=root/L"wiped-backup";
++    fs::create_directories(wiped);fs::create_directories(wipedBackup);
++    Check(PrepareUiDirectory(wiped,wipedBackup,seeded,entries).directory==seeded,
++        "a cleaner that wipes ui and ui-recovery still starts from the seeded mirror");
++    Check(SeedUiCache(wiped,root/L"seed-from-wiped",entries)==false,"a wiped installation cannot seed itself");
+     std::cout<<"PASS UI integrity: real zero-file regression, exact hashes, cache repair/reuse, bad backup and path boundary; manifest="<<BuiltUiManifest().size()<<"\n";
+ }
