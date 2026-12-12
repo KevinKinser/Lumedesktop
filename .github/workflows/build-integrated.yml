@@ -14,9 +14,6 @@ on:
       node_version:
         description: "Node version required by build-folia-runtime.ps1"
         default: "24.15.0"
-  push:
-    branches: [main]
-
 jobs:
   build:
     runs-on: windows-2022
@@ -93,24 +90,65 @@ jobs:
           Invoke-WebRequest -Uri $env:OFFICIAL_INSTALLER -OutFile "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe"
           Get-Item "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe" | Select-Object Name, Length
 
-      - name: Extract pinned wallpaper runtime from official installer
+      - name: Prepare pinned wallpaper runtime
+        continue-on-error: true
         shell: pwsh
         run: |
-          $repo = "$env:GITHUB_WORKSPACE\lume-src"
-          $extract = Join-Path $repo 'build-artifacts\native-rebuild\official-extract'
-          $dest = Join-Path $repo 'build-artifacts\native-rebuild\wallpaper-runtime'
-          New-Item -ItemType Directory -Force -Path $extract, $dest | Out-Null
-          & $env:LUME_INNOUNP -x -q -b "-d$extract" "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe"
-          foreach ($name in @('mpv.exe','d3dcompiler_43.dll')) {
-            $hit = Get-ChildItem -LiteralPath $extract -Filter $name -Recurse -File | Select-Object -First 1
-            if (-not $hit) { throw "$name not found in official installer" }
-            Copy-Item -LiteralPath $hit.FullName -Destination (Join-Path $dest $name) -Force
-            Write-Host "$name <- $($hit.FullName)"
+          $repo      = "$env:GITHUB_WORKSPACE\lume-src"
+          $installer = "$env:GITHUB_WORKSPACE\payload\LumeSetup-1.1.6.exe"
+          $extract   = Join-Path $repo 'build-artifacts\native-rebuild\official-extract'
+          $dest      = Join-Path $repo 'build-artifacts\native-rebuild\wallpaper-runtime'
+          $installed = "$env:GITHUB_WORKSPACE\lume-official"
+          New-Item -ItemType Directory -Force -Path $extract, $dest, $installed | Out-Null
+
+          function Copy-Runtime($root) {
+            if (-not (Test-Path -LiteralPath $root)) { return }
+            foreach ($name in @('mpv.exe','d3dcompiler_43.dll')) {
+              if (Test-Path -LiteralPath (Join-Path $dest $name)) { continue }
+              $hit = Get-ChildItem -LiteralPath $root -Filter $name -Recurse -File -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+              if ($hit) {
+                Copy-Item -LiteralPath $hit.FullName -Destination (Join-Path $dest $name) -Force
+                Write-Host "$name <- $($hit.FullName)"
+              }
+            }
           }
-          Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dest 'mpv.exe'), (Join-Path $dest 'd3dcompiler_43.dll') |
-            Select-Object Path, Hash
+
+          # 1) innounp (may not understand Inno Setup 6.7)
+          Write-Host '--- attempt 1: innounp ---'
+          & $env:LUME_INNOUNP -x -q -b "-d$extract" $installer 2>&1 | Select-Object -First 15 | Out-Host
+          Copy-Runtime $extract
+
+          # 2) 7-Zip Inno unpacker
+          if (-not (Test-Path -LiteralPath (Join-Path $dest 'mpv.exe'))) {
+            Write-Host '--- attempt 2: 7-Zip ---'
+            $7z = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+            if (-not $7z) { $7z = "$env:ProgramFiles\7-Zip\7z.exe" }
+            if (Test-Path -LiteralPath $7z) {
+              & $7z x -y "-o$extract" $installer 2>&1 | Select-Object -Last 15 | Out-Host
+              Copy-Runtime $extract
+            }
+          }
+
+          # 3) silent installation, then read the real installed runtime
+          if (-not (Test-Path -LiteralPath (Join-Path $dest 'mpv.exe'))) {
+            Write-Host '--- attempt 3: silent install ---'
+            $p = Start-Process -FilePath $installer `
+                   -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL',"/DIR=$installed") `
+                   -PassThru -Wait
+            Write-Host "installer exit code: $($p.ExitCode)"
+            foreach ($r in @($installed, "$env:ProgramFiles\Lume", "${env:ProgramFiles(x86)}\Lume",
+                             "$env:LOCALAPPDATA\Programs\Lume", "$env:LOCALAPPDATA\Lume")) { Copy-Runtime $r }
+          }
+
+          foreach ($name in @('mpv.exe','d3dcompiler_43.dll')) {
+            $f = Join-Path $dest $name
+            if (-not (Test-Path -LiteralPath $f)) { throw "$name not found after 3 extraction attempts" }
+            Write-Host "$name sha256: $((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash)"
+          }
 
       - name: Configure and build (MSVC x64)
+        if: always()
         shell: cmd
         working-directory: lume-src/native-rebuild
         run: |
@@ -128,7 +166,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Build full LumeSetup installer
-        if: ${{ inputs.make_installer != false }}
+        if: ${{ always() && inputs.make_installer != false }}
         continue-on-error: true
         shell: cmd
         working-directory: lume-src/native-rebuild
@@ -147,7 +185,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Create release with installer
-        if: ${{ inputs.make_installer != false }}
+        if: ${{ always() && inputs.make_installer != false }}
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
