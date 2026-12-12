@@ -187,8 +187,7 @@ jobs:
         run: |
           chcp 65001
           call "%VCVARS%"
-          if not exist "%GITHUB_WORKSPACE%\installer-out" mkdir "%GITHUB_WORKSPACE%\installer-out"
-          powershell -NoProfile -ExecutionPolicy Bypass -File "%GITHUB_WORKSPACE%\scripts\package-wrapper.ps1" -IncludeWallpaperValidationRuntime -WallpaperValidationOnly -VerificationMode Quick -AllowDirtySource -OutputDirectory "%GITHUB_WORKSPACE%\installer-out"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%GITHUB_WORKSPACE%\scripts\package-wrapper.ps1"
 
       - name: Upload installer
         if: always()
