@@ -138,20 +138,21 @@ inline std::shared_ptr<const WidgetBitmap> BitmapFromHicon(HICON icon, int size)
 
 inline std::shared_ptr<const WidgetBitmap> ExtractExeIcon(const std::wstring& exe) {
     if (exe.empty()) return nullptr;
-    HICON large = nullptr, small = nullptr;
+    // NB: rpcndr.h #defines `small` as `char`, so never use it as an identifier.
+    HICON largeIcon = nullptr, smallIcon = nullptr;
     std::shared_ptr<const WidgetBitmap> bmp;
     // Ask the shell for a 256 px icon; modern apps (WeChat 4.x, QQ, ...) ship one.
-    if (SUCCEEDED(SHDefExtractIconW(exe.c_str(), 0, 0, &large, &small,
+    if (SUCCEEDED(SHDefExtractIconW(exe.c_str(), 0, 0, &largeIcon, &smallIcon,
                                    MAKELONG(kDockIconPixels * 2, 32)))) {
-        if (large) bmp = BitmapFromHicon(large, kDockIconPixels);
+        if (largeIcon) bmp = BitmapFromHicon(largeIcon, kDockIconPixels);
     }
-    if (small) DestroyIcon(small);
-    if (large) DestroyIcon(large);
+    if (smallIcon) DestroyIcon(smallIcon);
+    if (largeIcon) DestroyIcon(largeIcon);
     if (!bmp) {
-        large = nullptr;
-        if (ExtractIconExW(exe.c_str(), 0, &large, nullptr, 1) > 0 && large)
-            bmp = BitmapFromHicon(large, kDockIconPixels);
-        if (large) DestroyIcon(large);
+        largeIcon = nullptr;
+        if (ExtractIconExW(exe.c_str(), 0, &largeIcon, nullptr, 1) > 0 && largeIcon)
+            bmp = BitmapFromHicon(largeIcon, kDockIconPixels);
+        if (largeIcon) DestroyIcon(largeIcon);
     }
     return bmp;
 }
