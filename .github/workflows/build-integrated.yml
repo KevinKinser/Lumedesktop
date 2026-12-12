@@ -53,7 +53,18 @@ jobs:
           $dst = "$env:GITHUB_WORKSPACE\lume-src\native-rebuild"
           Copy-Item -LiteralPath "$src\dock_session.cpp" -Destination "$dst\apps\shell\dock_session.cpp" -Force
           Copy-Item -LiteralPath "$src\dock_tray_area.h" -Destination "$dst\platform\windows\dock\dock_tray_area.h" -Force
-          Get-FileHash -Algorithm SHA256 -LiteralPath "$dst\apps\shell\dock_session.cpp", "$dst\platform\windows\dock\dock_tray_area.h" |
+          # The upstream proxy renders every HICON at 48 px; upsize it so the
+          # control center and our fallback bitmap downsample instead of stretch.
+          $proxy = "$dst\platform\windows\control_center\tray_icon_proxy.cpp"
+          if (Test-Path -LiteralPath $proxy) {
+            $text = [System.IO.File]::ReadAllText($proxy)
+            $patched = $text.Replace('constexpr int kIconRenderSize = 48;', 'constexpr int kIconRenderSize = 128;')
+            if ($patched -ne $text) {
+              [System.IO.File]::WriteAllText($proxy, $patched, (New-Object System.Text.UTF8Encoding($false)))
+              Write-Host 'tray proxy icon render size -> 128'
+            } else { Write-Warning 'kIconRenderSize pattern not found (left unchanged)' }
+          }
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$dst\apps\shell\dock_session.cpp", "$dst\platform\windows\dock\dock_tray_area.h", $proxy |
             Select-Object Path, Hash
 
       - name: Upload merge report
