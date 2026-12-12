@@ -46,6 +46,16 @@ jobs:
           PRS: ${{ inputs.prs || '23,87,59,56,55,33,32,22,7' }}
         run: bash "$GITHUB_WORKSPACE/scripts/merge-prs.sh"
 
+      - name: Apply Dock tray-area overlay
+        shell: pwsh
+        run: |
+          $src = "$env:GITHUB_WORKSPACE\overlay"
+          $dst = "$env:GITHUB_WORKSPACE\lume-src\native-rebuild"
+          Copy-Item -LiteralPath "$src\dock_session.cpp" -Destination "$dst\apps\shell\dock_session.cpp" -Force
+          Copy-Item -LiteralPath "$src\dock_tray_area.h" -Destination "$dst\platform\windows\dock\dock_tray_area.h" -Force
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$dst\apps\shell\dock_session.cpp", "$dst\platform\windows\dock\dock_tray_area.h" |
+            Select-Object Path, Hash
+
       - name: Upload merge report
         if: always()
         uses: actions/upload-artifact@v4
