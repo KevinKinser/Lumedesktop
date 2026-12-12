@@ -4,6 +4,7 @@
 // Header-only on purpose so no CMake source list has to change.
 #include "core/dock/dock_model.h"
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/control_center/tray_icon_proxy.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windows.h>
@@ -191,6 +192,71 @@ inline bool ContainsAny(const std::wstring& text, const std::vector<std::wstring
     for (const auto& needle : needles) if (text.find(needle) != std::wstring::npos) return true;
     return false;
 }
+inline std::string LowerUtf8(std::string text) {
+    for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return text;
+}
+// Tray tooltips carry live status ("微信 (3)", "QQ - 2 条消息"). Strip the
+// suffix so a tooltip can also be matched against a Dock item's display name.
+inline std::string PlainName(const std::string& text) {
+    std::string out = LowerUtf8(text);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (out[i] == '(' || out[i] == '[' || (out[i] == '-' && i + 1 < out.size() && out[i + 1] == ' ')) {
+            out.resize(i);
+            break;
+        }
+    }
+    const auto full = out.find("\xEF\xBC\x88");  // U+FF08 full-width '('
+    if (full != std::string::npos) out.resize(full);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    return out;
+}
+inline std::string ExeStem(const std::wstring& exe) {
+    const auto slash = exe.find_last_of(L"\\/");
+    return LowerUtf8(Utf8(slash == std::wstring::npos ? exe : exe.substr(slash + 1)));
+}
+// Identities of the apps already represented by a normal Dock icon. A tray
+// entry is suppressed when it belongs to one of them, so opening WeChat from
+// the tray area never adds a second WeChat icon to the running area.
+struct Claims {
+    std::set<std::string> exes, stems, names;
+    std::set<DWORD> pids;
+};
+inline Claims ClaimsFrom(const std::vector<dock::Item>& dockItems) {
+    Claims claims;
+    auto addPath = [&](const std::string& path) {
+        if (path.empty()) return;
+        claims.exes.insert(dock_sources::PathKey(path));
+        const auto slash = path.find_last_of("\\/");
+        claims.stems.insert(LowerUtf8(slash == std::string::npos ? path : path.substr(slash + 1)));
+    };
+    auto addWindow = [&](std::uint64_t handle) {
+        if (!handle) return;
+        const HWND window = reinterpret_cast<HWND>(handle);
+        if (!IsWindow(window)) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (pid) claims.pids.insert(pid);
+    };
+    for (const auto& item : dockItems) {
+        // Only a *running* normal icon claims the app. A pinned shortcut whose
+        // program is closed must not hide the tray icon that lets it be reopened.
+        const bool live = item.kind == dock::Kind::Running || item.kind == dock::Kind::Window ||
+                          ((item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Lume ||
+                            item.kind == dock::Kind::Collection) && item.running);
+        if (!live) continue;
+        addPath(item.path);
+        addPath(item.target);
+        addPath(item.runningProgram);
+        if (!item.name.empty()) {
+            const auto plain = PlainName(item.name);
+            if (plain.size() >= 2) claims.names.insert(plain);
+        }
+        addWindow(item.window);
+        if (!item.animationWindows.empty()) addWindow(item.animationWindows.front());
+    }
+    return claims;
+}
 
 struct EnumState {
     struct Raw { HWND hwnd; DWORD pid; std::wstring cls, title; bool visible; LONG_PTR ex; };
@@ -314,6 +380,9 @@ struct Entry {
     std::string key, name;
     cc::TrayOverflowItem native;
     HWND window = nullptr;  // hidden main window, set for the enumeration fallback
+    // Process identity used to deduplicate against normal Dock running icons.
+    std::string exeKey, exeStem, plainName;
+    DWORD pid = 0;
 };
 
 class Area final {
@@ -324,6 +393,15 @@ public:
         std::vector<Entry> next;
         std::set<std::string> seen;
         std::set<DWORD> trayPids;
+        auto identify = [](Entry& entry, HWND window) {
+            GetWindowThreadProcessId(window, &entry.pid);
+            const auto exe = detail::ExePathForWindow(window);
+            if (!exe.empty()) {
+                entry.exeKey = dock_sources::PathKey(Utf8(exe));
+                entry.exeStem = detail::ExeStem(exe);
+            }
+            entry.plainName = detail::PlainName(entry.name);
+        };
         for (const auto& icon : live) {
             if (!icon.hwnd || !IsWindow(icon.hwnd)) continue;
             const auto key = MakeKey(icon.hwnd, icon.uID);
@@ -333,6 +411,7 @@ public:
             entry.name = Utf8(icon.name);
             if (entry.name.empty()) entry.name = "后台应用";
             entry.native = icon;
+            identify(entry, icon.hwnd);
             next.push_back(std::move(entry));
             DWORD pid = 0;
             GetWindowThreadProcessId(icon.hwnd, &pid);
@@ -349,6 +428,7 @@ public:
             entry.name = Utf8(app.title);
             if (entry.name.empty()) entry.name = "后台应用";
             entry.window = app.window;
+            identify(entry, app.window);
             next.push_back(std::move(entry));
         }
         entries_ = std::move(next);
@@ -356,12 +436,15 @@ public:
 
     // Visible Dock items (Kind::Running). Called after dock::DockItemsFor.
     // When merging is on, infrequently used icons collapse into one "more" item.
-    std::vector<dock::Item> Items(bool showRunning) const {
+    // A tray entry whose app already has a normal (pinned/running/window) Dock
+    // icon is skipped: the app is open, so there must be only one icon for it.
+    std::vector<dock::Item> Items(bool showRunning, const std::vector<dock::Item>& dockItems) const {
         std::vector<dock::Item> out;
         if (!showRunning) return out;
+        claims_ = detail::ClaimsFrom(dockItems);
         std::vector<const Entry*> common, rare;
         for (const auto& entry : entries_) {
-            if (rules_.hidden.count(entry.key)) continue;
+            if (rules_.hidden.count(entry.key) || Duplicated(entry)) continue;
             const auto used = rules_.usage.find(entry.key);
             const bool frequent = rules_.favorites.count(entry.key) != 0 ||
                                   (used != rules_.usage.end() && used->second > 0);
@@ -403,7 +486,7 @@ public:
     std::shared_ptr<const WidgetBitmap> Icon(const std::string& key) const {
         if (IsMore(key)) {
             for (const auto& entry : entries_)
-                if (!rules_.hidden.count(entry.key)) {
+                if (!rules_.hidden.count(entry.key) && !Duplicated(entry)) {
                     if (const auto hi = detail::HighResIcon(IconWindow(entry))) return hi;
                     if (entry.native.icon) return entry.native.icon;
                 }
@@ -453,10 +536,17 @@ public:
     Rules& Prefs() { return rules_; }
     void SetRules(Rules rules) { rules_ = std::move(rules); }
 private:
+    bool Duplicated(const Entry& entry) const {
+        if (!entry.exeKey.empty() && claims_.exes.count(entry.exeKey)) return true;
+        if (!entry.exeStem.empty() && claims_.stems.count(entry.exeStem)) return true;
+        if (entry.pid && claims_.pids.count(entry.pid)) return true;
+        return entry.plainName.size() >= 2u && claims_.names.count(entry.plainName) != 0;
+    }
     static HWND IconWindow(const Entry& entry) {
         return entry.window ? entry.window : entry.native.hwnd;
     }
     Rules rules_;
     std::vector<Entry> entries_;
+    mutable detail::Claims claims_;
 };
 }  // namespace lume::shell::dock_tray
