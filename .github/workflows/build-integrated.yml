@@ -22,6 +22,9 @@ jobs:
     env:
       UPSTREAM: HloongDev/Lumedesktop
       OFFICIAL_INSTALLER: https://github.com/HloongDev/Lumedesktop/releases/download/v1.1.6/LumeSetup-1.1.6.exe
+      NPM_CONFIG_LOGLEVEL: silent
+      NPM_CONFIG_FUND: "false"
+      NPM_CONFIG_AUDIT: "false"
 
     steps:
       - name: Checkout this kit
@@ -185,7 +188,7 @@ jobs:
           chcp 65001
           call "%VCVARS%"
           if not exist "%GITHUB_WORKSPACE%\installer-out" mkdir "%GITHUB_WORKSPACE%\installer-out"
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\scripts\package-original-pages.ps1 -IncludeWallpaperValidationRuntime -WallpaperValidationOnly -VerificationMode Quick -AllowDirtySource -OutputDirectory "%GITHUB_WORKSPACE%\installer-out"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%GITHUB_WORKSPACE%\scripts\package-wrapper.ps1" -IncludeWallpaperValidationRuntime -WallpaperValidationOnly -VerificationMode Quick -AllowDirtySource -OutputDirectory "%GITHUB_WORKSPACE%\installer-out"
 
       - name: Upload installer
         if: always()
