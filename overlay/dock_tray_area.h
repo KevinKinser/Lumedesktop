@@ -170,6 +170,108 @@ inline std::shared_ptr<const WidgetBitmap> HighResIcon(HWND hwnd) {
     cache.emplace(exe, bmp);
     return bmp;
 }
+
+// ---------------------------------------------------------------------------
+// Fallback for tray apps that started before Lume (or never refreshed their
+// icon): the WM_COPYDATA proxy only sees NIM_ADD / NIM_MODIFY while Lume is
+// running. Such apps still have a hidden main window plus a hidden tray/message
+// host window in the same process, so enumerate those windows instead.
+struct BackgroundApp {
+    HWND window = nullptr;
+    DWORD pid = 0;
+    std::wstring title;
+};
+
+inline std::wstring Lower(const std::wstring& text) {
+    std::wstring out = text;
+    for (auto& ch : out) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    return out;
+}
+inline bool ContainsAny(const std::wstring& text, const std::vector<std::wstring>& needles) {
+    for (const auto& needle : needles) if (text.find(needle) != std::wstring::npos) return true;
+    return false;
+}
+
+struct EnumState {
+    struct Raw { HWND hwnd; DWORD pid; std::wstring cls, title; bool visible; LONG_PTR ex; };
+    std::vector<Raw>* rows;
+};
+inline BOOL CALLBACK CollectWindows(HWND hwnd, LPARAM param) {
+    auto* rows = reinterpret_cast<EnumState*>(param)->rows;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    wchar_t title[512]{}, cls[256]{};
+    const int len = GetWindowTextW(hwnd, title, 512);
+    GetClassNameW(hwnd, cls, 256);
+    rows->push_back({hwnd, pid, cls, len > 0 ? std::wstring(title, static_cast<std::size_t>(len)) : std::wstring{},
+                     IsWindowVisible(hwnd) != FALSE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE)});
+    return TRUE;
+}
+
+inline std::vector<BackgroundApp> BackgroundApps(const std::set<DWORD>& skipPids) {
+    std::vector<EnumState::Raw> rows;
+    EnumState state{&rows};
+    EnumWindows(CollectWindows, reinterpret_cast<LPARAM>(&state));
+
+    static const std::vector<std::wstring> hostMarks = {
+        L"tray", L"notifyicon", L"hostwindow", L"messagewindow", L"trayicon", L"systray"};
+    static const std::vector<std::wstring> skipClassMarks = {
+        L"ime", L"msctfime", L"gdi+", L"hook", L"xaml", L"corewindow", L"static",
+        L"desktopwindow", L"progman", L"workerw", L"shell_traywnd", L"systemtray_main",
+        L"monitor", L"control", L"cache", L"service", L"background", L"helper",
+        L"tooltip", L"dispatch", L"preview", L"dock", L"lume", L"electron_systempreferences"};
+    // Short words like "ime" would match ordinary titles ("Time", "Runtime"),
+    // so titles get a deliberately conservative blacklist.
+    static const std::vector<std::wstring> skipTitleMarks = {
+        L"gdi+", L"lume", L"preview", L"default ime", L"notification", L"tray"};
+    std::set<DWORD> hostPids;
+    for (const auto& row : rows) {
+        if (row.visible || !row.pid || row.pid == static_cast<DWORD>(GetCurrentProcessId())) continue;
+        const auto cls = Lower(row.cls), title = Lower(row.title);
+        if (ContainsAny(cls, hostMarks) || ContainsAny(title, hostMarks)) hostPids.insert(row.pid);
+    }
+
+    std::vector<BackgroundApp> found;
+    std::set<DWORD> done;
+    for (const auto& row : rows) {
+        if (row.visible || row.title.empty() || row.title.size() > 256) continue;
+        if (!row.pid || row.pid == static_cast<DWORD>(GetCurrentProcessId())) continue;
+        if (skipPids.count(row.pid) || !hostPids.count(row.pid) || done.count(row.pid)) continue;
+        if ((row.ex & WS_EX_TOOLWINDOW) && !(row.ex & WS_EX_APPWINDOW)) continue;
+        if (GetWindow(row.hwnd, GW_OWNER) && !(row.ex & WS_EX_APPWINDOW)) continue;
+        const auto cls = Lower(row.cls), title = Lower(row.title);
+        if (ContainsAny(cls, skipClassMarks) || ContainsAny(title, skipTitleMarks)) continue;
+        // System components live under %windir%; keep only real applications.
+        const auto exe = Lower(ExePathForWindow(row.hwnd));
+        if (exe.size() > 12 && (exe.compare(0, 10, L"c:\\windows") == 0 ||
+                               exe.find(L"\\windows\\system32") != std::wstring::npos)) continue;
+        done.insert(row.pid);
+        found.push_back({row.hwnd, row.pid, row.title});
+    }
+    return found;
+}
+
+// Apps that hide their window instead of closing it (Electron/Qt "close to
+// tray"). Show the hidden main window and fight the foreground lock.
+inline bool RestoreWindow(HWND window) {
+    if (!window || !IsWindow(window)) return false;
+    ShowWindow(window, SW_RESTORE);
+    ShowWindowAsync(window, SW_SHOW);
+    BringWindowToTop(window);
+    SetForegroundWindow(window);
+    if (GetForegroundWindow() != window) {
+        const DWORD foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+        const DWORD self = GetCurrentThreadId();
+        if (foregroundThread && foregroundThread != self) {
+            AttachThreadInput(self, foregroundThread, TRUE);
+            ShowWindow(window, SW_SHOW);
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+            AttachThreadInput(self, foregroundThread, FALSE);
+        }
+    }
+    return true;
+}
 }  // namespace detail
 
 struct Rules {
@@ -209,6 +311,7 @@ inline std::string SaveRules(const Rules& rules) {
 struct Entry {
     std::string key, name;
     cc::TrayOverflowItem native;
+    HWND window = nullptr;  // hidden main window, set for the enumeration fallback
 };
 
 class Area final {
@@ -218,13 +321,33 @@ public:
         const auto live = cc::SnapshotTrayProxyItems();
         std::vector<Entry> next;
         std::set<std::string> seen;
+        std::set<DWORD> trayPids;
         for (const auto& icon : live) {
             if (!icon.hwnd || !IsWindow(icon.hwnd)) continue;
             const auto key = MakeKey(icon.hwnd, icon.uID);
             if (!seen.insert(key).second) continue;
-            std::string name = Utf8(icon.name);
-            if (name.empty()) name = "后台应用";
-            next.push_back({key, std::move(name), icon});
+            Entry entry{};
+            entry.key = key;
+            entry.name = Utf8(icon.name);
+            if (entry.name.empty()) entry.name = "后台应用";
+            entry.native = icon;
+            next.push_back(std::move(entry));
+            DWORD pid = 0;
+            GetWindowThreadProcessId(icon.hwnd, &pid);
+            if (pid) trayPids.insert(pid);
+        }
+        // Tray apps that started before Lume never report NIM_ADD to the proxy.
+        // Their hidden main window is still there, so surface it as a fallback.
+        for (const auto& app : detail::BackgroundApps(trayPids)) {
+            const auto key = std::string(kPrefix) + "bg:" +
+                             std::to_string(reinterpret_cast<std::uintptr_t>(app.window));
+            if (!seen.insert(key).second) continue;
+            Entry entry{};
+            entry.key = key;
+            entry.name = Utf8(app.title);
+            if (entry.name.empty()) entry.name = "后台应用";
+            entry.window = app.window;
+            next.push_back(std::move(entry));
         }
         entries_ = std::move(next);
     }
@@ -279,14 +402,14 @@ public:
         if (IsMore(key)) {
             for (const auto& entry : entries_)
                 if (!rules_.hidden.count(entry.key)) {
-                    if (const auto hi = detail::HighResIcon(entry.native.hwnd)) return hi;
+                    if (const auto hi = detail::HighResIcon(IconWindow(entry))) return hi;
                     if (entry.native.icon) return entry.native.icon;
                 }
             return {};
         }
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
         if (it == entries_.end()) return {};
-        if (const auto hi = detail::HighResIcon(it->native.hwnd)) return hi;
+        if (const auto hi = detail::HighResIcon(IconWindow(*it))) return hi;
         return it->native.icon;
     }
     std::string Name(const std::string& key) const {
@@ -296,13 +419,15 @@ public:
     bool Contains(const std::string& key) const {
         return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
     }
-    // Forwards the click to the tray app's owner window, exactly as a click
-    // on the native tray icon would. Returns false for the "more" item.
+    // Tray items forward the click to the app's owner window exactly as a
+    // native tray click would; enumeration fallbacks show their hidden window.
+    // Returns false for the "more" item.
     bool Click(const std::string& key, bool rightClick, POINT screen) {
         if (IsMore(key)) return false;
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key; });
         if (it == entries_.end()) return false;
         rules_.usage[key] += 1;
+        if (it->window) return detail::RestoreWindow(it->window);
         return cc::DispatchTrayItemClick(it->native, rightClick, screen);
     }
     void ToggleExpanded() { rules_.expanded = !rules_.expanded; }
@@ -326,6 +451,9 @@ public:
     Rules& Prefs() { return rules_; }
     void SetRules(Rules rules) { rules_ = std::move(rules); }
 private:
+    static HWND IconWindow(const Entry& entry) {
+        return entry.window ? entry.window : entry.native.hwnd;
+    }
     Rules rules_;
     std::vector<Entry> entries_;
 };
