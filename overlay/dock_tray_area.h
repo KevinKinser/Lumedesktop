@@ -241,6 +241,8 @@ inline std::vector<BackgroundApp> BackgroundApps(const std::set<DWORD>& skipPids
         if (GetWindow(row.hwnd, GW_OWNER) && !(row.ex & WS_EX_APPWINDOW)) continue;
         const auto cls = Lower(row.cls), title = Lower(row.title);
         if (ContainsAny(cls, skipClassMarks) || ContainsAny(title, skipTitleMarks)) continue;
+        // The tray host window itself is a message-only window, never a main window.
+        if (ContainsAny(cls, hostMarks) || ContainsAny(title, hostMarks)) continue;
         // System components live under %windir%; keep only real applications.
         const auto exe = Lower(ExePathForWindow(row.hwnd));
         if (exe.size() > 12 && (exe.compare(0, 10, L"c:\\windows") == 0 ||
